@@ -85,7 +85,7 @@ def test_gateway_state_emits_label_fields():
     assert "setpoint" in da
     assert ot["label"] == "RESTING"
     assert ot["label"] not in {"NO BOND", "DISTANT"}
-    assert ot["unit"] == "nM"
+    assert ot["unit"] == "/10"
 
 
 # ── Acceptance B: gap sensitivity ────────────────────────────────────────────
@@ -93,16 +93,16 @@ def test_gateway_state_emits_label_fields():
 
 def test_low_da_shows_anhedonic_family():
     p = CHEMICAL_PARAMS["dopamine"]
-    # Well below natural setpoint with clear negative gap
-    lab = label_for("dopamine", value_nM=1.0, setpoint_nM=p["tonic_setpoint"])
+    # Well below natural setpoint (4.0) with clear negative gap
+    lab = label_for("dopamine", value_nM=0.5, setpoint_nM=p["tonic_setpoint"])
     assert lab["name"] in {"ANHEDONIC", "NO DRIVE", "LOW SEEKING"}
     assert lab["color"] in {"error", "warning"}
 
 
 def test_elevated_ot_shows_surge_family():
     p = CHEMICAL_PARAMS["oxytocin"]
-    # Strong elevation above setpoint
-    lab = label_for("oxytocin", value_nM=0.12, setpoint_nM=p["tonic_setpoint"])
+    # Strong elevation above setpoint (0.8 → 4.5 on 0–10 scale)
+    lab = label_for("oxytocin", value_nM=4.5, setpoint_nM=p["tonic_setpoint"])
     assert lab["name"] in {"WARMING", "CONNECTED", "DEEP SURGE", "SATURATED"}
     assert lab["name"] != "RESTING"
     assert lab["name"] not in {"NO BOND", "DISTANT"}
@@ -112,22 +112,22 @@ def test_elevated_ot_shows_surge_family():
 
 
 def test_adenosine_wake_threshold_not_exhausted():
-    # norm ≈ 3 → combined = 0.3 * 500 = 150
-    lab = label_for("adenosine", value_nM=150.0, setpoint_nM=100.0)
+    # norm = 3.0 on unified 0–10 scale
+    lab = label_for("adenosine", value_nM=3.0, setpoint_nM=2.0)
     assert lab["name"] in {"ALERT", "WELL RESTED", "BUILDING"}
     assert lab["name"] != "EXHAUSTED"
 
 
 def test_adenosine_enter_threshold_is_sleep_onset():
-    # SLEEP_ENTER = 8.0 → combined = 0.8 * 500 = 400
-    lab = label_for("adenosine", value_nM=400.0, setpoint_nM=100.0)
+    # SLEEP_ENTER = 8.0 on unified 0–10 scale
+    lab = label_for("adenosine", value_nM=8.0, setpoint_nM=2.0)
     assert lab["name"] in {"SLEEP ONSET", "EXHAUSTED", "TIRED"}
     # Must not be mid-ALERT
     assert lab["name"] not in {"WELL RESTED", "ALERT"}
 
 
 def test_adenosine_exhausted_past_enter():
-    lab = label_for("adenosine", value_nM=480.0, setpoint_nM=100.0)
+    lab = label_for("adenosine", value_nM=9.2, setpoint_nM=2.0)
     assert lab["name"] == "EXHAUSTED"
 
 
@@ -135,9 +135,9 @@ def test_adenosine_exhausted_past_enter():
 
 
 def test_annotate_includes_norm_max_for_sliders():
-    ann = annotate_chemical("dopamine", tonic=8.0, phasic=0.0, setpoint=8.0)
+    ann = annotate_chemical("dopamine", tonic=4.0, phasic=0.0, setpoint=4.0)
     assert ann["norm_max"] == CHEMICAL_PARAMS["dopamine"]["normalization_max"]
-    assert ann["normalized_10"] == 4.0  # 8/20*10
+    assert ann["normalized_10"] == 4.0
     assert abs(ann["gap"]) < 0.05
 
 
@@ -146,7 +146,7 @@ def test_cortisol_on_track_is_normal(monkeypatch):
     monkeypatch.setattr("src.sim.labels._hour_of_day", lambda _n: 20.0)
     from src.sim.tick import _circadian_offset
 
-    sp = 250.0
+    sp = CHEMICAL_PARAMS["cortisol"]["tonic_setpoint"]
     offset = _circadian_offset("cortisol", 20.0)
     value = max(0.0, sp + offset)
     lab = label_for("cortisol", value, sp, hour=20.0)

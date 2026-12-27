@@ -357,21 +357,29 @@ echo "15 Linux systemctl path is unchanged and never calls launchctl or osascrip
   [[ ! -e "$LOG/osascript.args" ]] || fail "linux start called osascript"
 )
 
-echo "16 default OS on this host follows uname (no Darwin leak)"
+echo "16 default OS on this host follows uname"
 (
   export MINA_LIB_ONLY=1
   unset MINA_OS
+  export MINA_LAUNCHCTL="$STUB/launchctl"
+  export MINA_OSASCRIPT="$STUB/osascript"
   export HOME="$HOME_DIR"
   export PATH="$STUB:/usr/bin:/bin"
   export LOG
   # shellcheck disable=SC1091
   source "$ROOT/scripts/mina"
   [[ "$OS" == "$(uname -s)" ]] || fail "OS=$OS uname=$(uname -s)"
-  [[ "$OS" != "Darwin" ]] || fail "this runner unexpectedly reports Darwin"
   reset_logs
-  _svc start >"$LOG/out" 2>"$LOG/err"
-  ran_line "$LOG/systemctl" mina
-  [[ ! -e "$LOG/launchctl" ]] || fail "default OS called launchctl"
+  if [[ "$OS" == "Darwin" ]]; then
+    set_direct print ok
+    _svc start >"$LOG/out" 2>"$LOG/err"
+    ran_line "$LOG/launchctl" print
+    [[ ! -e "$LOG/systemctl" ]] || fail "Darwin default OS called systemctl"
+  else
+    _svc start >"$LOG/out" 2>"$LOG/err"
+    ran_line "$LOG/systemctl" mina
+    [[ ! -e "$LOG/launchctl" ]] || fail "Linux default OS called launchctl"
+  fi
 )
 
 echo "17 uninstalled mina still errors before any service call"

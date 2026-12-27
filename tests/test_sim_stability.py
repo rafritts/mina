@@ -83,15 +83,15 @@ def test_16h_awake_does_not_floor_monoamine_setpoints():
 
 def test_sleep_clears_adenosine_phasic_reservoir():
     state = build_initial_state(BIG5)
-    # Force high sleep pressure in the phasic (wake) reservoir
-    state.levels["adenosine"].phasic = 400.0
-    state.levels["adenosine"].tonic = 100.0
+    # Force high sleep pressure in the phasic (wake) reservoir on 0–10 scale
+    state.levels["adenosine"].phasic = 6.5
+    state.levels["adenosine"].tonic = 2.0
     before = state.levels["adenosine"].tonic + state.levels["adenosine"].phasic
     for _ in range(int(6 * 3600 / 10)):
         tick(state, 10.0, sleeping=True)
     after = state.levels["adenosine"].tonic + state.levels["adenosine"].phasic
-    assert after < before * 0.5, f"Sleep did not clear ADE: {before:.0f} → {after:.0f}"
-    assert _norm(state, "adenosine") < 4.0
+    assert after < before * 0.5, f"Sleep did not clear ADE: {before:.2f} → {after:.2f}"
+    assert _norm(state, "adenosine") < 3.0
 
 
 def test_auto_sleep_cycle_recovers():
@@ -134,28 +134,18 @@ def test_repair_lifts_old_floor_scars():
     from src.sim.state import ChemicalState, ChemicalLevel
     import tempfile, os, json
 
-    # Build a scarred state like production had
+    # Build a scarred state like old 25%-floor builds produced
     state = build_initial_state(BIG5)
-    state.levels["dopamine"].tonic = 2.0
-    state.levels["dopamine"].setpoint = 2.0
-    state.levels["norepinephrine"].tonic = 0.75
-    state.levels["norepinephrine"].setpoint = 0.75
-    state.levels["adenosine"].phasic = 400.0
+    state.levels["dopamine"].tonic = 1.0
+    state.levels["dopamine"].setpoint = 1.0
+    state.levels["norepinephrine"].tonic = 0.4
+    state.levels["norepinephrine"].setpoint = 0.4
+    state.levels["adenosine"].phasic = 6.5
 
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "sim_state.json")
         state.save(path)
-        # Patch SIM_STATE_FILE
-        import src.sim.sim as sim_mod
-        import src.config.config as cfg
-        old = cfg.SIM_STATE_FILE
-        try:
-            cfg.SIM_STATE_FILE = path
-            sim_mod.SIM_STATE_FILE = path
-            s = Sim()
-            da = s._state.levels["dopamine"]
-            assert da.setpoint >= CHEMICAL_PARAMS["dopamine"]["tonic_setpoint"] * 0.9
-            assert da.tonic >= CHEMICAL_PARAMS["dopamine"]["tonic_setpoint"] * 0.65
-        finally:
-            cfg.SIM_STATE_FILE = old
-            sim_mod.SIM_STATE_FILE = old
+        s = Sim(big5=BIG5, state_file=path)
+        da = s._state.levels["dopamine"]
+        assert da.setpoint >= CHEMICAL_PARAMS["dopamine"]["tonic_setpoint"] * 0.9
+        assert da.tonic >= CHEMICAL_PARAMS["dopamine"]["tonic_setpoint"] * 0.65

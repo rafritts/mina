@@ -53,21 +53,22 @@ Design target: overall **B+ chemical fidelity** (see `docs/chemical_fidelity_tie
 
 ### Per-turn pipeline (`src/brain/pipeline.py`)
 
+5 LLM calls per turn (encoder, insula, hippocampus, PFC, mouth):
+
 ```
 user message
     → Encoder (amygdala)     LLM, state-blind salience axes 0–10
-    → Chemistry function     deterministic Class-1 deltas only
-    → Decoder                snapshot: normalized / setpoint / gap / rate
-    → Insula                 LLM: felt state from decoder + Big 5
-    → Memory retrieve        KAG + RAG (sliding + episodic) in parallel
-    → Context assembly       LLM summaries of window + RAG
-    → Hippocampus pillar     LLM: situational context (framed by felt state)
-    → PFC pillar             LLM: strategy + constructs system prompt
-    → Mouth (Mina)           LLM: reply JSON (text + optional scene fields)
-    → Persist window, logs, sliding RAG, scene_context.json
+    → Chemistry function     deterministic Class-1 deltas (signed spikes & dips) + Class 2/3 neural drives
+    → Interoceptive compiler deterministic BodyState brief (6 sparse felt axes + momentum + biases)
+    → Insula                 LLM: context-aware felt state (fuses body weather + incoming message + Big 5)
+    → Memory retrieve        KAG + RAG (sliding + episodic) in parallel, deterministic formatting
+    → Hippocampus pillar     LLM: situational context (framed by felt state + live scene)
+    → PFC pillar             LLM: backend regulation + strategy + builds system prompt
+    → Mouth (Mina)           LLM: reply JSON (text + live scene fields)
+    → Persist window, logs, sliding RAG, scene_context.json, token_stats
 ```
 
-Pillars are **sequential and cumulative**. Insula reframes what hippocampus treats as notable; hippocampus + felt state feed PFC; mouth never sees raw chemistry.
+Pillars are **sequential and cumulative**. Chat and FREETIME share one `run_pillar_chain()` runner so both paths stay in lockstep.
 
 ### Background
 
@@ -129,25 +130,23 @@ mina/
 
 **Module:** `src/sim/`
 
-- **State:** tonic + phasic + setpoint + receptor sensitivity per chemical (`state.py`), persisted to `run/sim_state.json`.
-- **Tick:** every 10s (`sim.py` background thread → `tick.py`).
-- **External input:** only `Sim.apply_delta` / `apply_chemistry_from_encoder` — conversation, tools, FREETIME, admin all share one interface.
-- **Params:** data-only table in `params.py` (weights, half-lives, normalization max, opponent rules). Tune here first when behavior is wrong.
+- **Core 10 on a unified 0–10 physiological scale:** `dopamine`, `serotonin`, `norepinephrine`, `epinephrine`, `oxytocin`, `endorphins`, `crh`, `cortisol`, `adenosine`, `melatonin`. Every variable is actively driven and wired into the interoceptive compiler; legacy v1 mixed-unit `sim_state.json` files auto-migrate on load. Additional chemicals sit behind the **Expansion Gate** in `docs/chemical_fidelity_tiers.md`.
+- **State:** `tonic` + signed `phasic` (spikes and dips) + `setpoint` + receptor `sensitivity`, plus four decaying upstream neural drives (`social_bonding`, `hedonic_comfort`, `social_pain`, `threat_load`) so Class 2/3 chemistry only responds to its real perceptual pathway (`bonding` → oxytocin, `threat/loss` → CRH → cortisol; trivia never fakes bonding and happy excitement never triggers stress cortisol).
+- **Tick:** every 10s (`sim.py` background thread → `tick.py`), with virtual circadian clock support for `sim.advance()`.
+- **Interoceptive compiler (`src/sim/interoception.py`):** pure Python layer that compresses the sim into 6 sparse, pre-calibrated felt axes + temporal momentum + behavioral physics before the Insula runs — eliminating raw-number misreads and baseline gloom.
+- **Params:** data-only table in `params.py` (weights, half-lives, drive couplings, opponent rules, Big 5 biases). Tune here first when behavior is wrong.
 
 **Classes** (must not be collapsed):
 
-| Class | Examples | Update path |
-|-------|----------|-------------|
-| 1 Fast NT | DA, 5-HT, NE, epinephrine | Encoder axes → chemistry function deltas |
-| 2 Peptides | oxytocin, endorphins, substance P, … | Tick accumulation from sustained Class 1 |
-| 3 Hormonal | cortisol (via CRH…), sex hormones, … | Tick / cascade only |
-| 4 Scaffold | glutamate, GABA, ACh (as modeled) | Supporting dynamics |
+| Class | Core 10 Chemicals | Update path |
+|-------|-------------------|-------------|
+| 1 Fast NT | `dopamine`, `serotonin`, `norepinephrine`, `epinephrine` | Direct signed phasic deltas from encoder + register-shift gating |
+| 2 Slow peptides / sleep | `oxytocin`, `endorphins`, `adenosine` | Tick integration from specific neural drives (`social_bonding`, `hedonic_comfort`, `social_pain`) or wake time |
+| 3 Hormonal / clock | `crh`, `cortisol`, `melatonin` | Two-stage HPA cascade (`threat_load` → CRH → cortisol) + circadian clock |
 
-Concentrations are **working nM**. Decoder maps to 0–10 normalized with setpoint, gap, rate. Core chemicals always shown; others only when \|gap\| ≥ 2.
+**Big 5** loads from `config.json` → `load_big5()` (defaults in `config.py`). Traits bias setpoints, Class-1 gain/weights, Class-2/3 neural drives, and Insula/PFC behavior. **Traits do not drift**; lasting change is tonic chemistry. Encoder never sees Big 5 or chemistry (state-blind perception).
 
-**Big 5** loads from `config.json` → `load_big5()` (defaults in `config.py`). Traits bias chemistry params and insula/PFC prompts. **Traits do not drift**; lasting change is tonic chemistry. Encoder never sees Big 5 or chemistry (state-blind perception).
-
-**Sleep:** high adenosine → auto-sleep until pressure clears (minimum sleep duration enforced). FREETIME skips while sleeping.
+**Sleep:** high adenosine (≥ 8.0/10) → auto-sleep until pressure clears (≤ 3.0/10 after minimum sleep duration). FREETIME skips while sleeping.
 
 ---
 
@@ -247,8 +246,8 @@ cd ui && npm run dev           # :2050 (dev script already pins host/port)
 
 ## Identity and character
 
-- **`identity/MINA.md`** — voice, appearance, apartment, conversational rules. Loaded into pillar/mouth context.
-- **`identity/CUSTOMIZATION.md`** — optional, **gitignored**, appended as personal override.
+- **`identity/MINA.md`** — voice, appearance, apartment, conversational rules. Loaded once into the mouth system prompt (omitted from KAG memory block to prevent duplication).
+- **`CUSTOMIZATION.md`** — optional, **gitignored** at repo root (see `CUSTOMIZATION.md.example`), appended as personal override.
 - **`config.json`** — at least `username` for relationship files; optional `big5` overrides.
 
 Mina is not an assistant persona. She is a character with chemistry, memory, and the right to be unhelpful or distant.

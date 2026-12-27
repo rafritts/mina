@@ -61,8 +61,8 @@ def test_multiday_circadian_does_not_ratchet_setpoints(monkeypatch):
     cort = state.levels["cortisol"].setpoint
     da = state.levels["dopamine"].setpoint
 
-    mel_tol = max(2.0, 0.15 * mel0)
-    cort_tol = max(2.0, 0.15 * cort0)
+    mel_tol = max(0.2, 0.15 * mel0)
+    cort_tol = max(0.2, 0.15 * cort0)
     assert abs(mel - mel0) <= mel_tol, f"mel setpoint ratcheted: {mel0:.2f} → {mel:.2f}"
     assert abs(cort - cort0) <= cort_tol, f"cort setpoint ratcheted: {cort0:.2f} → {cort:.2f}"
     natural_da = CHEMICAL_PARAMS["dopamine"]["tonic_setpoint"]
@@ -71,7 +71,7 @@ def test_multiday_circadian_does_not_ratchet_setpoints(monkeypatch):
 
 
 def test_circadian_tonic_still_swings(monkeypatch):
-    """Rhythm preserved: night mel tonic above setpoint; day mel low."""
+    """Rhythm preserved: night mel tonic peaks above setpoint; day mel low."""
     state = build_initial_state(BIG5)
 
     monkeypatch.setattr("src.sim.tick._hour_of_day", lambda _n: 2.0)
@@ -79,7 +79,7 @@ def test_circadian_tonic_still_swings(monkeypatch):
         tick(state, 10.0, sleeping=False)
     mel_night = state.levels["melatonin"].tonic
     mel_sp_night = state.levels["melatonin"].setpoint
-    assert mel_night > mel_sp_night + 10.0, (
+    assert mel_night > mel_sp_night + 2.0, (
         f"night mel should peak above setpoint: tonic={mel_night:.1f} sp={mel_sp_night:.1f}"
     )
 
@@ -88,42 +88,31 @@ def test_circadian_tonic_still_swings(monkeypatch):
         tick(state, 10.0, sleeping=False)
     mel_day = state.levels["melatonin"].tonic
     mel_sp_day = state.levels["melatonin"].setpoint
-    # Day trough: offset ≈ −amplitude; tonic near floor, not above setpoint
-    assert mel_day <= mel_sp_day + 1.0, (
+    assert mel_day <= mel_sp_day + 0.5, (
         f"day mel should be at/below setpoint: tonic={mel_day:.1f} sp={mel_sp_day:.1f}"
     )
-    assert mel_night > mel_day + 20.0, "night→day swing missing"
+    assert mel_night > mel_day + 2.5, "night→day swing missing"
 
 
 def test_repair_circadian_setpoint_scars():
     """Production-like ratcheted mel/cort setpoints reset on Sim load."""
     state = build_initial_state(BIG5)
-    state.levels["melatonin"].setpoint = 42.0
-    state.levels["melatonin"].tonic = 42.0
-    state.levels["cortisol"].setpoint = 362.0
-    state.levels["cortisol"].tonic = 362.0
+    state.levels["melatonin"].setpoint = 2.5
+    state.levels["melatonin"].tonic = 2.5
+    state.levels["cortisol"].setpoint = 4.5
+    state.levels["cortisol"].tonic = 4.5
     # DA stays healthy — must not be mass-reset
     da_sp = state.levels["dopamine"].setpoint
 
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "sim_state.json")
         state.save(path)
-        import src.sim.sim as sim_mod
-        import src.config.config as cfg
-
-        old = cfg.SIM_STATE_FILE
-        try:
-            cfg.SIM_STATE_FILE = path
-            sim_mod.SIM_STATE_FILE = path
-            s = Sim()
-            mel_nat = biased_natural_setpoint("melatonin", BIG5)
-            cort_nat = biased_natural_setpoint("cortisol", BIG5)
-            assert abs(s._state.levels["melatonin"].setpoint - mel_nat) < 0.01
-            assert abs(s._state.levels["cortisol"].setpoint - cort_nat) < 0.01
-            assert abs(s._state.levels["dopamine"].setpoint - da_sp) < 0.01
-        finally:
-            cfg.SIM_STATE_FILE = old
-            sim_mod.SIM_STATE_FILE = old
+        s = Sim(big5=BIG5, state_file=path)
+        mel_nat = biased_natural_setpoint("melatonin", BIG5)
+        cort_nat = biased_natural_setpoint("cortisol", BIG5)
+        assert abs(s._state.levels["melatonin"].setpoint - mel_nat) < 0.01
+        assert abs(s._state.levels["cortisol"].setpoint - cort_nat) < 0.01
+        assert abs(s._state.levels["dopamine"].setpoint - da_sp) < 0.01
 
 
 # ── DEFECT-2: sleep persistence ──────────────────────────────────────────────
@@ -171,23 +160,13 @@ def test_sim_init_restores_sleep():
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "sim_state.json")
         state.save(path)
-        import src.sim.sim as sim_mod
-        import src.config.config as cfg
-
-        old = cfg.SIM_STATE_FILE
-        try:
-            cfg.SIM_STATE_FILE = path
-            sim_mod.SIM_STATE_FILE = path
-            s = Sim()
-            assert s.is_sleeping() is True
-            assert s._sleep_elapsed_s == 1800.0
-            assert s._state.sleeping is True
-            assert s._state.sleep_started_at == 1_700_000_000.0
-            info = s.sleep_info()
-            assert info["sleep_started_at"] == 1_700_000_000.0
-        finally:
-            cfg.SIM_STATE_FILE = old
-            sim_mod.SIM_STATE_FILE = old
+        s = Sim(big5=BIG5, state_file=path)
+        assert s.is_sleeping() is True
+        assert s._sleep_elapsed_s == 1800.0
+        assert s._state.sleeping is True
+        assert s._state.sleep_started_at == 1_700_000_000.0
+        info = s.sleep_info()
+        assert info["sleep_started_at"] == 1_700_000_000.0
 
 
 def test_set_sleeping_writes_through_to_state():
@@ -241,8 +220,8 @@ def test_cortisol_true_stress_still_positive_gap(monkeypatch):
 
     lvl = state.levels["cortisol"]
     offset = _circadian_offset("cortisol", hour)
-    # Well above circadian target
-    lvl.tonic = lvl.setpoint + offset + 400.0
+    # Well above circadian target on 0–10 scale
+    lvl.tonic = lvl.setpoint + offset + 3.5
     lvl.phasic = 0.0
 
     out = decode(state)

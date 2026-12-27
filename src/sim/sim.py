@@ -208,9 +208,14 @@ class Sim:
                 if name not in repaired:
                     repaired.append(name)
             max_total = float(p["normalization_max"]) * CHEMICAL_TOTAL_CAP_MULT
+            if lvl.tonic > max_total:
+                lvl.tonic = max_total
+                lvl.phasic = min(0.0, lvl.phasic)
+                if name not in repaired:
+                    repaired.append(name)
             excess = (lvl.tonic + lvl.phasic) - max_total
             if excess > 0:
-                lvl.phasic = max(-lvl.tonic, lvl.phasic - excess)
+                lvl.phasic = max(0.0, lvl.phasic - excess)
                 if name not in repaired:
                     repaired.append(name)
         if repaired:

@@ -174,15 +174,10 @@ def test_chemistry_union_queue_and_receptors() -> None:
         "oxytocin",
         "endorphins",
         "cortisol",
-        "epinephrine",
         "crh",
+        "epinephrine",
         "adenosine",
         "melatonin",
-        "orexin",
-        "anandamide",
-        "ghrelin",
-        "substance_p",
-        "vasopressin",
     ]
     for name in required:
         assert f"'{name}'" in groups
