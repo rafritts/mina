@@ -204,6 +204,18 @@ Not a multi-client Open WebUI product path by default; local single user.
 
 ---
 
+## MCP server (`src/mcp/server.py`)
+
+Stdio Model Context Protocol server exposing Mina's live backend (`MINA_BACKEND_URL`, default `http://127.0.0.1:5100`) to LLM agents (Antigravity, Claude Code, etc.):
+
+```bash
+PYTHONPATH=. .venv/bin/python -m src.mcp.server
+```
+
+Tools: `talk_to_mina` (with optional `include_mind=True`), `get_mina_state`, `get_last_turn_trace`, `get_live_scene`, `get_chat_history`, `get_freetime_sessions`, `set_mina_chemistry`, `advance_mina_time`, `trigger_freetime`, `reset_mina_chemistry`. Resources: `mina://state`, `mina://last-context`.
+
+---
+
 ## UI (`ui/`)
 
 Next.js 16 + React 19 + Tailwind. Production port **2050**.

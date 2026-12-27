@@ -81,7 +81,13 @@ def _user_grok_home() -> Path:
 
 
 def _link_or_copy(src: Path, dst: Path) -> None:
-    """Ensure dst provides src's content without clobbering a real local file."""
+    """
+    Ensure dst provides src's content without clobbering a real local file.
+
+    Grok CLI updates auth.json via atomic rename, which can break a symlink
+    inside MINA_GROK_HOME and leave a 2-byte `{}` stub behind. Repair empty
+    stubs automatically when src has real content.
+    """
     if not src.is_file():
         return
     try:
@@ -90,7 +96,13 @@ def _link_or_copy(src: Path, dst: Path) -> None:
                 return
             dst.unlink()
         elif dst.exists():
-            return  # user-supplied file in MINA_GROK_HOME — leave it
+            try:
+                if dst.stat().st_size <= 4 and src.stat().st_size > 4:
+                    dst.unlink()
+                else:
+                    return  # user-supplied file in MINA_GROK_HOME — leave it
+            except OSError:
+                return
         dst.symlink_to(src)
     except OSError:
         try:

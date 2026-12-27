@@ -344,6 +344,13 @@ async def get_turn():
     return get_status()
 
 
+@app.get("/api/chat-store")
+async def get_chat_store():
+    """Server-owned chat transcript (read-only view for MCP / clients)."""
+    from src.application.infra import ui_chat
+    return ui_chat.read_store()
+
+
 # ── /v1/chat/completions ──────────────────────────────────────────────────────
 
 @app.post("/v1/chat/completions")
