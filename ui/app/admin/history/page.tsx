@@ -5,6 +5,7 @@ import { Segmented } from '../../components/Segmented'
 import { StateNotice } from '../../components/StateNotice'
 import { useHistoryPoller } from '../../lib/hooks/useHistoryPoller'
 import {
+  CartesianGrid,
   LineChart,
   Line,
   XAxis,
@@ -18,22 +19,27 @@ const CHART_GROUPS: { label: string; fields: string[]; colors: string[] }[] = [
   {
     label: 'Monoamines',
     fields: ['dopamine', 'serotonin', 'norepinephrine'],
-    colors: ['#d4a574', '#5dcf9b', '#7aafef'],
+    colors: ['#dfa971', '#5fd3a0', '#7eb6f7'],
+  },
+  {
+    label: 'Bonding',
+    fields: ['oxytocin', 'endorphins'],
+    colors: ['#eb7fa6', '#f0be82'],
   },
   {
     label: 'Stress',
-    fields: ['cortisol', 'norepinephrine'],
-    colors: ['#e87880', '#7aafef'],
+    fields: ['cortisol', 'crh', 'epinephrine'],
+    colors: ['#ee7c86', '#b79ef5', '#e8ba62'],
+  },
+  {
+    label: 'Sleep & Clock',
+    fields: ['adenosine', 'melatonin'],
+    colors: ['#7eb6f7', '#b79ef5'],
   },
   {
     label: 'Derived',
     fields: ['energy', 'hedonic_tone', 'mood_valence', 'anxiety'],
-    colors: ['#d4a574', '#b39df0', '#5dcf9b', '#e87880'],
-  },
-  {
-    label: 'Social',
-    fields: ['oxytocin', 'social_warmth'],
-    colors: ['#e878a0', '#fb7185'],
+    colors: ['#dfa971', '#b79ef5', '#5fd3a0', '#ee7c86'],
   },
 ]
 
@@ -62,7 +68,9 @@ export default function HistoryPage() {
   return (
     <div className="page page-wide">
       <h1 className="page-title">History</h1>
-      <p className="page-desc">Chemical and derived-state trajectories over the recent window.</p>
+      <p className="page-desc">
+        Core 10 neurochemical and derived-state trajectories over the recent window.
+      </p>
 
       <div className="flex flex-wrap items-center gap-3 mb-4">
         <Segmented
@@ -90,20 +98,21 @@ export default function HistoryPage() {
           <StateNotice
             bare
             tone="loading"
-            className="min-h-64 items-center"
+            className="min-h-72 items-center"
             title="Loading history"
             detail="Pulling samples for this window."
           />
         ) : chartData.length === 0 ? (
           <StateNotice
             bare
-            className="min-h-64 items-center"
+            className="min-h-72 items-center"
             title="No history samples yet"
             detail="Trajectories appear after the sim has been running in this window."
           />
         ) : (
-          <ResponsiveContainer width="100%" height={300}>
+          <ResponsiveContainer width="100%" height={340}>
             <LineChart data={chartData}>
+              <CartesianGrid stroke="rgba(255,255,255,0.05)" strokeDasharray="3 3" />
               <XAxis
                 dataKey="ts"
                 type="number"
@@ -116,18 +125,27 @@ export default function HistoryPage() {
                   return d.toLocaleDateString([], { month: 'short', day: 'numeric' })
                 }}
                 stroke="var(--border)"
-                tick={{ fill: 'var(--text-muted)', fontSize: 11, fontFamily: 'var(--font-geist-mono)' }}
+                tick={{
+                  fill: 'var(--text-muted)',
+                  fontSize: 11,
+                  fontFamily: 'var(--font-geist-mono)',
+                }}
                 scale="time"
               />
               <YAxis
+                domain={[0, 10]}
                 stroke="var(--border)"
-                tick={{ fill: 'var(--text-muted)', fontSize: 11, fontFamily: 'var(--font-geist-mono)' }}
+                tick={{
+                  fill: 'var(--text-muted)',
+                  fontSize: 11,
+                  fontFamily: 'var(--font-geist-mono)',
+                }}
               />
               <Tooltip
                 contentStyle={{
                   background: 'var(--bg-elevated)',
-                  border: '1px solid var(--border)',
-                  borderRadius: 8,
+                  border: '1px solid var(--border-strong)',
+                  borderRadius: 10,
                   fontSize: 12,
                   fontFamily: 'var(--font-geist-mono)',
                 }}
@@ -146,7 +164,7 @@ export default function HistoryPage() {
                   type="monotone"
                   dataKey={f}
                   stroke={group.colors[i]}
-                  strokeWidth={1.5}
+                  strokeWidth={2}
                   dot={false}
                   connectNulls
                 />

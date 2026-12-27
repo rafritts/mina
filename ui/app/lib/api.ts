@@ -21,17 +21,35 @@ export interface ChemicalEntry {
   value: number
   unit: string
   label: string
-  /** 0–1 fraction of normalization_max (legacy / theme) */
+  /** 0–1 fraction of normalization_max */
   normalized: number
   /** Decoder-scale 0–10 */
   normalized_10?: number
   setpoint?: number
   setpoint_10?: number
-  /** Gap vs circadian-adjusted target (SPEC-62/63) */
+  /** Gap vs circadian-adjusted target */
   gap?: number
   label_color?: string
   implication?: string
   norm_max?: number
+}
+
+export interface BodyStateAxis {
+  state: string
+  intensity: number
+  score: number
+  cue: string
+}
+
+export interface BodyStateData {
+  posture: 'baseline' | 'mild_shift' | 'clear_shift' | 'intense' | string
+  max_intensity?: number
+  sleeping?: boolean
+  ferocious_sleep_pressure?: boolean
+  axes?: Record<string, BodyStateAxis>
+  momentum?: string[]
+  behavioral_biases?: string[]
+  prompt_block?: string
 }
 
 export interface VitalEntry {
@@ -52,19 +70,17 @@ export interface SecretionQueueEntry {
   chemical: string
   remaining: number
   rate_per_sim_hour: number
-  posted_at: number
+  posted_at?: number
 }
 
 export interface StateData {
   chemicals: Record<string, ChemicalEntry>
+  drives?: Record<string, number>
+  body_state?: BodyStateData
   sleeping: boolean
-  /** Seconds into current sleep bout (0 when awake). */
   sleep_elapsed_s?: number
-  /** Unix ts when current sleep bout started (null/undefined when awake). */
   sleep_started_at?: number | null
-  /** Unix ts of most recent sleep onset (survives wake). */
   last_sleep_started_at?: number | null
-  /** Unix ts of most recent wake. */
   last_woke_at?: number | null
   second_order: Record<string, number>
   third_order: Record<string, number>
@@ -82,9 +98,36 @@ export interface StateData {
   cycle_day: number
 }
 
+export interface SceneEntry {
+  name: string
+  clothing?: string
+  position?: string
+}
+
+export interface SceneBeat {
+  when: string
+  what: string
+}
+
+export interface SceneSnapshot {
+  clothing: SceneEntry[]
+  positions: SceneEntry[]
+  scene_time: string
+  timeline: SceneBeat[]
+  plans: SceneBeat[]
+  updated_at?: number
+}
+
+export interface SceneResponse {
+  scene: SceneSnapshot
+  has_content: boolean
+  inject: string
+  system_prompt: string
+  updated_at: number
+}
+
 export interface FreetimeTool {
   name: string
-  /** Short chip text (e.g. Diary, Water). */
   label?: string
   preview: string
   result?: string
@@ -95,6 +138,7 @@ export interface FreetimeContext {
   encoder?: Record<string, unknown>
   relationship_modifier?: number
   sim_snapshot?: Record<string, { normalized?: number; setpoint?: number; gap?: number; rate?: number }>
+  body_state?: BodyStateData
   big5?: Record<string, number>
   assembly?: ContextAssembly
   insula?: Record<string, unknown>
@@ -111,17 +155,13 @@ export interface FreetimeSession {
   duration_s?: number
   message?: string
   reply?: string
-  /** Clean one-line summary for list rows. */
   summary?: string
-  /** Narrative body (reply or last diary paragraph). */
   body?: string
   preview?: string
-  /** Deduped short tool labels for chips. */
   labels?: string[]
   tools?: FreetimeTool[]
   source?: string
   has_context?: boolean
-  /** Present on full detail responses. */
   context?: FreetimeContext
   diaries?: string[]
 }
@@ -190,9 +230,7 @@ export interface EventEntry {
   id?: string
   ts: number
   type: string
-  // stimulus / response / activity events
   preview?: string
-  // tool events
   tool?: string
   args?: Record<string, unknown>
   result?: string
@@ -200,7 +238,6 @@ export interface EventEntry {
   deltas?: Record<string, number>
 }
 
-/** Latest pillar context assembly (GET /api/context). */
 export interface ContextAssembly {
   window_context?: string
   rag_context?: string
@@ -218,6 +255,7 @@ export interface ContextRecord {
   encoder?: Record<string, unknown>
   relationship_modifier?: number
   sim_snapshot?: Record<string, { normalized?: number; setpoint?: number; gap?: number; rate?: number }>
+  body_state?: BodyStateData
   big5?: Record<string, number>
   assembly?: ContextAssembly
   insula?: Record<string, unknown>

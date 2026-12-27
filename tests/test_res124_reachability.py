@@ -44,20 +44,20 @@ def test_mobile_drawer_includes_the_same_nav_including_chat() -> None:
         css,
     )
     assert re.search(
-        r"@media \(min-width:\s*640px\)\s*\{[^}]*\.nav-menu-btn\s*\{[^}]*display:\s*none",
+        r"@media \(min-width:\s*(?:640|768)px\)\s*\{[^}]*\.nav-menu-btn\s*\{[^}]*display:\s*none",
         css,
         re.S,
     )
     assert re.search(
-        r"\.primary-nav\s*\{[^}]*display:\s*none",
+        r"\.(?:primary-nav|studio-rail)\s*\{[^}]*display:\s*none",
         css,
     )
     shell = _text("components/shell/WorkspaceShell.tsx")
-    assert 'className="nav-menu-btn"' in shell
+    assert "nav-menu-btn" in shell
     assert 'className="nav-drawer"' in shell
-    assert shell.count("<PrimaryNav") == 2
+    assert "<PrimaryNav" in shell
     drawer = shell.split('className="nav-drawer"', 1)[1]
-    assert "<PrimaryNav" in drawer
+    assert "railContent" in drawer or "<PrimaryNav" in drawer
 
 
 def test_header_scene_clear_tools_and_presence() -> None:
@@ -104,14 +104,13 @@ def test_chat_send_edit_redo_mind_persist() -> None:
 
 def test_thoughtstream_sections_and_silence() -> None:
     mind = _text("components/ThoughtStream.tsx")
-    for label in ("Sense", "Chem", "Feel", "Memory", "Situate", "Decide", "Speak"):
-        assert f"label: '{label}'" in mind
+    for stage_id in ("sense", "chemistry", "feel", "remember", "situate", "decide", "speak"):
+        assert f"id: '{stage_id}'" in mind
     for title in (
-        "Chem · appraisal",
-        "Insula · felt state",
-        "Memory · what surfaces",
-        "Hippocampus · situation",
-        "PFC · internal monologue",
+        "Appraisal & Body Weather",
+        "Insula · Felt State",
+        "Memory & Situation",
+        "PFC · Formulating Response",
     ):
         assert title in mind
     assert "Chose silence" in mind

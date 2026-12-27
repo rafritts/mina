@@ -221,7 +221,7 @@ export default function ContextPage() {
     <div className="page space-y-4">
       <div className="page-head">
         <div>
-          <h1 className="page-title">Context</h1>
+          <h1 className="page-title">Turn Trace</h1>
           <p className="page-desc mb-0">
             Latest pillar chain — also written to <code className="mono">run/last_context.md</code>
           </p>

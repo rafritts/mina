@@ -22,10 +22,15 @@ export type StoredMind = {
   stageLabel: string | null
   stimulus: string | null
   encoder: Record<string, unknown> | null
+  body?: Record<string, unknown> | null
   emotion: Record<string, unknown> | null
   memory: { type: 'rag' | 'kag'; text: string; bucket?: string }[]
   context: Record<string, unknown> | null
   reasoning: Record<string, unknown> | null
+  scene?: Record<string, unknown> | null
+  startedAt?: number | null
+  completedAt?: number | null
+  stageTimes?: Record<string, number>
   completed: boolean
   skipped: boolean
 }
@@ -104,16 +109,34 @@ function sanitizeMind(raw: unknown): StoredMind | undefined {
       }
     }
   }
+  const stageTimesRaw = asRecord(m.stageTimes)
+  const stageTimes: Record<string, number> | undefined = stageTimesRaw
+    ? Object.fromEntries(
+        Object.entries(stageTimesRaw).filter(
+          (e): e is [string, number] => typeof e[1] === 'number' && Number.isFinite(e[1]),
+        ),
+      )
+    : undefined
+
   return {
     active: Boolean(m.active),
     stage: typeof m.stage === 'string' ? m.stage : null,
     stageLabel: typeof m.stageLabel === 'string' ? m.stageLabel : null,
     stimulus: typeof m.stimulus === 'string' ? m.stimulus : null,
     encoder: asRecord(m.encoder),
+    ...(asRecord(m.body) ? { body: asRecord(m.body) } : {}),
     emotion: asRecord(m.emotion),
     memory,
     context: asRecord(m.context),
     reasoning: asRecord(m.reasoning),
+    ...(asRecord(m.scene) ? { scene: asRecord(m.scene) } : {}),
+    ...(typeof m.startedAt === 'number' && Number.isFinite(m.startedAt)
+      ? { startedAt: m.startedAt }
+      : {}),
+    ...(typeof m.completedAt === 'number' && Number.isFinite(m.completedAt)
+      ? { completedAt: m.completedAt }
+      : {}),
+    ...(stageTimes && Object.keys(stageTimes).length > 0 ? { stageTimes } : {}),
     completed: Boolean(m.completed),
     skipped: Boolean(m.skipped),
   }

@@ -7,8 +7,17 @@ import {
   useRef,
   useState,
 } from 'react'
-import { Check, Pencil, RotateCcw, X } from 'lucide-react'
-import { Button } from '@/components/ui/button'
+import { motion } from 'framer-motion'
+import {
+  ArrowUp,
+  Check,
+  Copy,
+  Loader2,
+  Pencil,
+  RotateCcw,
+  Sparkles,
+  X,
+} from 'lucide-react'
 import {
   fetchRemoteChatStore,
   pushRemoteChatStore,
@@ -23,6 +32,7 @@ import {
   type TurnMind,
 } from '../lib/stream'
 import { ThoughtStream } from './ThoughtStream'
+import { LiveContextRail } from './LiveContextRail'
 import { useWorkspaceChrome } from './shell/workspace-chrome'
 import { MinaMark } from './MinaMark'
 
@@ -32,23 +42,17 @@ interface ChatMessage {
   id: string
   role: Role
   content: string
-  /** Pillar thought process captured for this turn (assistant only). */
   mind?: TurnMind
 }
 
-/** Legacy browser-only keys — migrated once into the shared server store. */
 const LEGACY_STORAGE_KEY = 'mina-chat-messages'
 const LEGACY_PREFS_KEY = 'mina-chat-prefs'
-
 const POLL_MS = 4000
 
 function renderMessageBody(content: string) {
-  return (
-    <span className="whitespace-pre-wrap">{stripImageMarkup(content)}</span>
-  )
+  return <span className="whitespace-pre-wrap">{stripImageMarkup(content)}</span>
 }
 
-/** Last user bubble only — inline edit, then re-run the tip turn. */
 function UserMessage({
   content,
   canEdit,
@@ -113,59 +117,75 @@ function UserMessage({
             }
           }}
         />
-        <div className="msg-edit-actions">
-          <Button
+        <div className="flex items-center gap-1.5 pt-1">
+          <span className="mono text-[10.5px] text-faint mr-1">⌘/Ctrl+Enter</span>
+          <button
             type="button"
-            variant="outline"
-            size="sm"
-            className="msg-action-btn"
+            className="btn btn-soft btn-sm"
             onClick={save}
             disabled={!draft.trim()}
           >
-            <Check className="msg-action-icon" aria-hidden />
+            <Check className="h-3.5 w-3.5" aria-hidden />
             Save
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="msg-action-btn"
-            onClick={cancel}
-          >
-            <X className="msg-action-icon" aria-hidden />
+          </button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={cancel}>
+            <X className="h-3.5 w-3.5" aria-hidden />
             Cancel
-          </Button>
-          <span className="msg-edit-hint">⌘/Ctrl+Enter</span>
+          </button>
         </div>
       </div>
     )
   }
 
   return (
-    <div className="msg-user-wrap">
-      <div className="msg msg-user">
-        {renderMessageBody(content)}
-      </div>
+    <div className="msg-user-wrap group">
+      <div className="msg-user">{renderMessageBody(content)}</div>
       {canEdit ? (
-        <div className="msg-actions msg-actions-user">
-          <Button
+        <div className="opacity-65 group-hover:opacity-100 transition-opacity">
+          <button
             type="button"
-            variant="ghost"
-            size="sm"
-            className="msg-action-btn"
+            className="btn btn-ghost btn-sm h-6 px-2 text-[11px] text-faint hover:text-secondary"
             onClick={() => {
               setDraft(content)
               setEditing(true)
             }}
-            title="Edit message"
+            title="Edit message & re-run"
             aria-label="Edit message"
           >
-            <Pencil className="msg-action-icon" aria-hidden />
+            <Pencil className="h-3 w-3" aria-hidden />
             Edit
-          </Button>
+          </button>
         </div>
       ) : null}
     </div>
+  )
+}
+
+function CopyButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false)
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1400)
+    } catch {
+      /* ignore */
+    }
+  }
+  return (
+    <button
+      type="button"
+      className="btn btn-ghost btn-sm h-6 px-2 text-[11px] text-faint hover:text-secondary"
+      onClick={() => void copy()}
+      title="Copy response"
+    >
+      {copied ? (
+        <Check className="h-3 w-3 text-[var(--success)]" aria-hidden />
+      ) : (
+        <Copy className="h-3 w-3" aria-hidden />
+      )}
+      {copied ? 'Copied' : 'Copy'}
+    </button>
   )
 }
 
@@ -174,6 +194,7 @@ function hasMindContent(mind: TurnMind | undefined): boolean {
   return Boolean(
     mind.stimulus ||
       mind.encoder ||
+      mind.body ||
       mind.emotion ||
       mind.context ||
       mind.reasoning ||
@@ -221,24 +242,29 @@ function fromStored(msgs: StoredChatMessage[]): ChatMessage[] {
   }))
 }
 
+const STARTER_PROMPTS = [
+  'Hey Mina — how are you feeling right now?',
+  'What have you been thinking about while you were alone?',
+  'Tell me honestly — how does today feel from your side?',
+]
+
 export function ChatApp() {
-  // Shell renders immediately; hydrate from shared server store only.
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [input, setInput] = useState('')
   const [sending, setSending] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [hydrated, setHydrated] = useState(false)
   const [mind, setMind] = useState<TurnMind>(EMPTY_TURN_MIND)
+  const [pendingUserText, setPendingUserText] = useState<string | null>(null)
+  const [sceneRevision, setSceneRevision] = useState(0)
 
   const bottomRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const sendingRef = useRef(false)
   const mindRef = useRef<TurnMind>(EMPTY_TURN_MIND)
   const messagesRef = useRef<ChatMessage[]>([])
-  /** Last putRevision from this machine’s disk store. */
   const serverPutRevisionRef = useRef(0)
   const serverUpdatedAtRef = useRef(0)
-  /** True while a clear is pushing, so a poll does not restore the old list. */
   const dirtyRef = useRef(false)
 
   useEffect(() => {
@@ -246,14 +272,23 @@ export function ChatApp() {
   }, [messages])
 
   const applyRemote = useCallback(
-    (
-      store: {
-        messages: StoredChatMessage[]
-        updatedAt: number
-        putRevision: number
-      },
-    ) => {
-      setMessages(fromStored(store.messages))
+    (store: {
+      messages: StoredChatMessage[]
+      updatedAt: number
+      putRevision: number
+    }) => {
+      const next = fromStored(store.messages)
+      setMessages(next)
+      setPendingUserText((cur) => {
+        if (!cur) return null
+        const last = next[next.length - 1]
+        if (last && last.role === 'user' && last.content.trim() === cur.trim()) {
+          return null
+        }
+        // If assistant already landed for this turn, drop optimistic bubble too
+        if (last && last.role === 'assistant') return null
+        return cur
+      })
       serverUpdatedAtRef.current = store.updatedAt
       serverPutRevisionRef.current = store.putRevision
       dirtyRef.current = false
@@ -261,20 +296,16 @@ export function ChatApp() {
     [],
   )
 
-  /**
-   * Push an explicit message list (Clear). Messages are otherwise server-owned.
-   */
   const flushRemoteStore = useCallback(
     async (list?: ChatMessage[]): Promise<boolean> => {
       const remote = await fetchRemoteChatStore()
-      const baseRevision =
-        remote?.putRevision ?? serverPutRevisionRef.current
-      const messages =
+      const baseRevision = remote?.putRevision ?? serverPutRevisionRef.current
+      const nextMessages =
         list !== undefined
           ? toStored(list)
           : remote?.messages ?? toStored(messagesRef.current)
 
-      const result = await pushRemoteChatStore(messages, { baseRevision })
+      const result = await pushRemoteChatStore(nextMessages, { baseRevision })
       if (result.ok) {
         serverUpdatedAtRef.current = result.store.updatedAt
         serverPutRevisionRef.current = result.store.putRevision
@@ -302,8 +333,6 @@ export function ChatApp() {
     ) {
       return
     }
-    // A clear is in flight. Take the server list once it lands, but do not
-    // mark the view clean until that push finishes.
     if (dirtyRef.current) {
       setMessages(fromStored(remote.messages))
       messagesRef.current = fromStored(remote.messages)
@@ -314,8 +343,23 @@ export function ChatApp() {
     applyRemote(remote)
   }, [applyRemote])
 
+  const finishTurnSmoothly = useCallback(async () => {
+    // Pull persisted transcript FIRST before hiding the live mind to avoid any flicker.
+    await pullChatStore()
+    setSending(false)
+    sendingRef.current = false
+    setPendingUserText(null)
+    setMind(EMPTY_TURN_MIND)
+    mindRef.current = EMPTY_TURN_MIND
+    setSceneRevision((r) => r + 1)
+  }, [pullChatStore])
+
   const onStreamEvent = useCallback(
     (event: StreamEvent) => {
+      if (event.type === 'scene_update') {
+        setSceneRevision((r) => r + 1)
+      }
+
       if (event.type === 'turn_status') {
         const st = event.payload.status
         if (st === 'running') {
@@ -323,30 +367,27 @@ export function ChatApp() {
           sendingRef.current = true
           setError(null)
         } else if (st === 'idle' || st === 'error') {
-          setSending(false)
-          sendingRef.current = false
           if (st === 'error' && event.payload.error) {
             setError(event.payload.error)
           }
-          setMind(EMPTY_TURN_MIND)
-          mindRef.current = EMPTY_TURN_MIND
-          void pullChatStore()
+          void finishTurnSmoothly()
         }
         return
       }
 
-      // Live mind is purely observational — only while a turn is running.
       if (!sendingRef.current) return
       if (
         event.type === 'stimulus_land' ||
         event.type === 'stage' ||
+        event.type === 'encoder' ||
+        event.type === 'body_state' ||
         event.type === 'emotion_pillar' ||
         event.type === 'context_pillar' ||
         event.type === 'reasoning' ||
         event.type === 'rag_hit' ||
         event.type === 'kag_selection' ||
-        event.type === 'response_complete' ||
-        event.type === 'encoder'
+        event.type === 'scene_update' ||
+        event.type === 'response_complete'
       ) {
         setMind((prev) => {
           const next = reduceTurnMind(prev, event)
@@ -354,18 +395,17 @@ export function ChatApp() {
           return next
         })
         if (event.type === 'response_complete') {
-          // Transcript is written server-side; pull it.
           void pullChatStore()
         }
       }
     },
-    [pullChatStore],
+    [finishTurnSmoothly, pullChatStore],
   )
 
   const { connected } = useStream(onStreamEvent)
   const chrome = useWorkspaceChrome()
 
-  // Observe server turn status (survives mobile background / reconnect).
+  // Observe server turn status
   useEffect(() => {
     if (!hydrated) return
     let cancelled = false
@@ -383,14 +423,12 @@ export function ChatApp() {
           if (cancelled) return
           const running = data.status === 'running'
           if (running !== sendingRef.current) {
-            setSending(running)
-            sendingRef.current = running
             if (running) {
+              setSending(true)
+              sendingRef.current = true
               setError(null)
             } else {
-              setMind(EMPTY_TURN_MIND)
-              mindRef.current = EMPTY_TURN_MIND
-              void pullChatStore()
+              await finishTurnSmoothly()
             }
           }
           if (data.status === 'error' && data.error) {
@@ -417,9 +455,9 @@ export function ChatApp() {
       if (timer) clearTimeout(timer)
       document.removeEventListener('visibilitychange', onVis)
     }
-  }, [hydrated, pullChatStore])
+  }, [hydrated, finishTurnSmoothly])
 
-  // Hydrate from shared server store (phone / tablet / desktop same file).
+  // Hydrate shared server store
   useEffect(() => {
     let cancelled = false
     ;(async () => {
@@ -433,14 +471,11 @@ export function ChatApp() {
             updatedAt: remote.updatedAt,
             putRevision: remote.putRevision,
           })
-          // Drop any leftover browser-only transcript once server owns it.
           clearLegacyLocal()
           return
         }
 
-        // First boot: migrate this browser's localStorage into the shared store.
         const legacyMsgs = loadLegacyLocalMessages()
-
         if (legacyMsgs.length > 0) {
           setMessages(legacyMsgs)
           messagesRef.current = legacyMsgs
@@ -466,7 +501,6 @@ export function ChatApp() {
         }
       } catch {
         if (cancelled) return
-        // Offline hydrate: best-effort legacy so the UI isn't empty.
         const legacyMsgs = loadLegacyLocalMessages()
         if (legacyMsgs.length) setMessages(legacyMsgs)
       } finally {
@@ -478,11 +512,9 @@ export function ChatApp() {
     }
   }, [applyRemote])
 
-  // Poll transcript from disk. Fast while a turn is running so mobile resume
-  // and multi-device stay in sync without owning the process.
+  // Poll transcript from disk
   useEffect(() => {
     if (!hydrated) return
-
     let timer: ReturnType<typeof setTimeout> | null = null
     let cancelled = false
 
@@ -515,7 +547,7 @@ export function ChatApp() {
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, sending, mind])
+  }, [messages.length, sending, mind.stage, mind.encoder, mind.body, mind.emotion, mind.context, mind.reasoning])
 
   useEffect(() => {
     const onErase = (e: Event) => {
@@ -525,16 +557,13 @@ export function ChatApp() {
       setMind(EMPTY_TURN_MIND)
       mindRef.current = EMPTY_TURN_MIND
       dirtyRef.current = true
+      setSceneRevision((r) => r + 1)
       void flushRemoteStore([])
     }
     window.addEventListener('mina:erase-chat', onErase)
     return () => window.removeEventListener('mina:erase-chat', onErase)
   }, [flushRemoteStore])
 
-  /**
-   * Submit a turn. Server owns the entire pipeline + durable transcript.
-   * This only asks the backend to accept the job (202) — never waits for a reply.
-   */
   const submitTurn = useCallback(
     async (
       text: string,
@@ -544,8 +573,23 @@ export function ChatApp() {
       if (!message) return
 
       setError(null)
-      setMind(EMPTY_TURN_MIND)
-      mindRef.current = EMPTY_TURN_MIND
+      if (!opts?.redo) {
+        setPendingUserText(message)
+      }
+      const now = Date.now()
+      const seedMind: TurnMind = {
+        ...EMPTY_TURN_MIND,
+        active: true,
+        stage: 'sense',
+        stageLabel: 'Sensing',
+        stimulus: message.slice(0, 280),
+        startedAt: now,
+        stageTimes: { sense: now },
+      }
+      setMind(seedMind)
+      mindRef.current = seedMind
+      setSending(true)
+      sendingRef.current = true
 
       try {
         const res = await fetch('/api/chat', {
@@ -568,13 +612,15 @@ export function ChatApp() {
         if (!res.ok) {
           throw new Error(data.error ?? `HTTP ${res.status}`)
         }
-        // Accepted — observe from here on (status poll + chat-store + SSE).
         setSending(true)
         sendingRef.current = true
         void pullChatStore()
       } catch (e) {
         setSending(false)
         sendingRef.current = false
+        setPendingUserText(null)
+        setMind(EMPTY_TURN_MIND)
+        mindRef.current = EMPTY_TURN_MIND
         setError(e instanceof Error ? e.message : 'Send failed')
       } finally {
         textareaRef.current?.focus()
@@ -583,22 +629,22 @@ export function ChatApp() {
     [pullChatStore],
   )
 
-  const send = useCallback(async () => {
-    const text = input.trim()
-    if (!text || sending) return
+  const send = useCallback(
+    async (overrideText?: string) => {
+      const text = (overrideText ?? input).trim()
+      if (!text || sending) return
 
-    setInput('')
-    if (textareaRef.current) {
-      textareaRef.current.style.height = 'auto'
-    }
+      if (!overrideText) {
+        setInput('')
+        if (textareaRef.current) {
+          textareaRef.current.style.height = 'auto'
+        }
+      }
+      await submitTurn(text)
+    },
+    [input, sending, submitTurn],
+  )
 
-    // No local bubble — server writes the user message before the job starts.
-    await submitTurn(text)
-  }, [input, sending, submitTurn])
-
-  /**
-   * Redo: server rewinds pipeline + UI transcript, re-runs from the user text.
-   */
   const handleRedo = useCallback(
     async (messageId: string) => {
       if (sending) return
@@ -618,16 +664,11 @@ export function ChatApp() {
         setError('Nothing to regenerate from')
         return
       }
-
-      const userText = messages[userIdx].content
-      await submitTurn(userText, { redo: true })
+      await submitTurn(messages[userIdx].content, { redo: true })
     },
     [sending, messages, submitTurn],
   )
 
-  /**
-   * Edit last user message: server rewinds tip, replaces user text, re-runs.
-   */
   const handleEdit = useCallback(
     async (messageId: string, newContent: string) => {
       if (sending) return
@@ -704,11 +745,13 @@ export function ChatApp() {
   useLayoutEffect(() => {
     if (!chrome) return
     chrome.setStatusOverride(sending ? 'thinking' : !connected ? 'offline' : null)
-    return () => chrome.setStatusOverride(null)
-  }, [chrome, sending, connected])
+    chrome.setActiveStageLabel(sending ? mind.stageLabel ?? 'Thinking' : null)
+    return () => {
+      chrome.setStatusOverride(null)
+      chrome.setActiveStageLabel(null)
+    }
+  }, [chrome, sending, connected, mind.stageLabel])
 
-  // Newest archived mind is open; all older ones stay collapsed.
-  // While a turn is in flight, the live stream is the open mind — collapse archives.
   const lastAssistantWithMindId = [...messages]
     .reverse()
     .find((m) => m.role === 'assistant' && hasMindContent(m.mind))?.id
@@ -718,143 +761,217 @@ export function ChatApp() {
     .find((m) => m.role === 'user')?.id
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <section className="flex flex-1 min-h-0 min-w-0 flex-col">
-          <div className="flex-1 overflow-y-auto px-3 sm:px-6 py-5">
-            <div className="mx-auto max-w-2xl space-y-5">
-              {!hydrated ? null : messages.length === 0 && !sending ? (
-                <div className="empty">
-                  <MinaMark className="empty-mark" />
-                  <h1 className="empty-title">Say something real.</h1>
-                  <p className="empty-desc">
-                    Each reply keeps the mind that made it — open any turn to see
-                    feeling, memory, and strategy again.
-                  </p>
+    <div className="chat-studio">
+      {/* Main Conversation & Live Formulation Column */}
+      <section className="chat-column">
+        <div className="flex-1 overflow-y-auto px-3.5 sm:px-7 py-6">
+          <div className="mx-auto max-w-3xl space-y-6">
+            {!hydrated ? null : messages.length === 0 && !sending ? (
+              <div className="empty">
+                <div className="inline-flex items-center justify-center p-3 rounded-2xl surface-raised mb-5">
+                  <MinaMark className="h-10 w-10" />
                 </div>
-              ) : (
-                messages.map((m) => {
-                  if (m.role === 'user') {
-                    return (
-                      <div key={m.id} className="msg-row msg-row-user">
-                        <UserMessage
-                          content={m.content}
-                          canEdit={!sending && m.id === lastUserMessageId}
-                          onEdit={(next) => void handleEdit(m.id, next)}
-                        />
-                      </div>
-                    )
-                  }
-
-                  // Assistant turn: mind (collapsible) + reply + redo
+                <h1 className="serif text-[28px] font-normal tracking-tight text-[var(--text)] m-0 mb-2">
+                  Say something real.
+                </h1>
+                <p className="text-[13.5px] leading-relaxed text-muted m-0 mb-6">
+                  Watch each reply take shape live — appraisal, neurochemistry, body weather,
+                  constructed feeling, memory, and internal monologue — before she speaks.
+                </p>
+                <div className="flex flex-col gap-2 text-left">
+                  {STARTER_PROMPTS.map((prompt) => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      onClick={() => void send(prompt)}
+                      className="surface-interactive px-3.5 py-2.5 flex items-center justify-between gap-3 text-[13px] text-secondary hover:text-[var(--text)]"
+                    >
+                      <span>{prompt}</span>
+                      <Sparkles className="h-3.5 w-3.5 text-accent shrink-0 opacity-70" aria-hidden />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              messages.map((m) => {
+                if (m.role === 'user') {
                   return (
-                    <div key={m.id} className="assistant-turn space-y-2">
-                      {hasMindContent(m.mind) && m.mind && (
-                        <ThoughtStream
-                          mind={m.mind}
-                          collapsible
-                          defaultOpen={
-                            !sending && m.id === lastAssistantWithMindId
-                          }
-                        />
-                      )}
-                      <div className="msg-row msg-row-assistant">
-                        <div className="msg-assistant-wrap">
-                          <div className="msg msg-assistant">
-                            <div className="msg-label">Mina</div>
-                            {renderMessageBody(m.content)}
-                          </div>
-                          {!sending && (
-                            <div className="msg-actions">
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="sm"
-                                className="msg-action-btn"
-                                onClick={() => void handleRedo(m.id)}
-                                title="Redo response"
-                                aria-label="Redo response"
-                              >
-                                <RotateCcw
-                                  className="msg-action-icon"
-                                  aria-hidden
-                                />
-                                Redo
-                              </Button>
-                            </div>
-                          )}
-                        </div>
-                      </div>
+                    <div key={m.id} className="msg-row msg-row-user">
+                      <UserMessage
+                        content={m.content}
+                        canEdit={!sending && m.id === lastUserMessageId}
+                        onEdit={(next) => void handleEdit(m.id, next)}
+                      />
                     </div>
                   )
-                })
-              )}
+                }
 
-              {/* Live mind while pipeline runs — becomes the message mind when reply lands */}
-              {sending && (
-                <div className="assistant-turn space-y-2">
-                  {mind.active || hasMindContent(mind) ? (
-                    <ThoughtStream mind={mind} live />
-                  ) : (
-                    <div className="mind">
-                      <div className="mind-head">
-                        <span className="status-pill" data-tone="busy">
-                          <span className="dot dot-pulse" />
-                          Starting
-                        </span>
-                        <span className="label">Live</span>
-                      </div>
-                      <div className="mind-body">
-                        <p className="m-0 text-center text-[12px] mono text-faint py-1">
-                          Pipeline starting…
-                        </p>
+                return (
+                  <motion.div
+                    key={m.id}
+                    initial={{ opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.25 }}
+                    className="space-y-2.5"
+                  >
+                    {hasMindContent(m.mind) && m.mind && (
+                      <ThoughtStream
+                        mind={m.mind}
+                        collapsible
+                        defaultOpen={!sending && m.id === lastAssistantWithMindId}
+                      />
+                    )}
+                    <div className="msg-row msg-row-assistant">
+                      <div className="msg-assistant-wrap group">
+                        <div className="flex items-center gap-2 px-0.5">
+                          <MinaMark className="h-4 w-4 rounded-sm" />
+                          <span className="serif text-[13px] text-secondary">Mina</span>
+                          {m.mind?.emotion?.dominant_affect && (
+                            <span className="mono text-[10px] text-faint">
+                              · {m.mind.emotion.dominant_affect}
+                            </span>
+                          )}
+                        </div>
+                        <div className="msg-assistant-card pl-6">
+                          {renderMessageBody(m.content)}
+                        </div>
+                        {!sending && (
+                          <div className="flex items-center gap-1 pl-4 opacity-55 group-hover:opacity-100 transition-opacity">
+                            <CopyButton text={m.content} />
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm h-6 px-2 text-[11px] text-faint hover:text-secondary"
+                              onClick={() => void handleRedo(m.id)}
+                              title="Redo response"
+                              aria-label="Redo response"
+                            >
+                              <RotateCcw className="h-3 w-3" aria-hidden />
+                              Redo
+                            </button>
+                          </div>
+                        )}
                       </div>
                     </div>
-                  )}
+                  </motion.div>
+                )
+              })
+            )}
+
+            {/* Optimistic user bubble (0ms feedback before server chat-store sync) */}
+            {pendingUserText && (
+              <div className="msg-row msg-row-user">
+                <div className="msg-user-wrap">
+                  <div className="msg-user">{renderMessageBody(pendingUserText)}</div>
                 </div>
-              )}
-
-              {error && <div className="alert alert-error">{error}</div>}
-
-              <div ref={bottomRef} />
-            </div>
-          </div>
-
-          <div
-            className="shrink-0 border-t border-[var(--border)] px-3 sm:px-6 py-3 backdrop-blur-md"
-            style={{ background: 'color-mix(in srgb, var(--bg) 90%, transparent)' }}
-          >
-            <div className="mx-auto max-w-2xl space-y-2.5">
-              <div className="composer">
-                <textarea
-                  ref={textareaRef}
-                  value={input}
-                  onChange={(e) => {
-                    setInput(e.target.value)
-                    autoResize()
-                  }}
-                  onKeyDown={onKeyDown}
-                  placeholder="Message Mina…"
-                  rows={1}
-                  disabled={sending}
-                  className="field-area"
-                  aria-label="Message Mina"
-                />
-                <Button
-                  type="button"
-                  size="lg"
-                  className="shrink-0 self-end mb-0.5"
-                  onClick={() => void send()}
-                  disabled={sending || !input.trim()}
-                >
-                  {sending ? '…' : 'Send'}
-                </Button>
               </div>
-              <p className="text-center text-[10px] mono text-faint m-0">
-                Enter to send · Shift+Enter for newline
-              </p>
+            )}
+
+            {/* Live Formulation Theater while pipeline runs */}
+            {sending && (
+              <div className="space-y-2.5">
+                {mind.active || hasMindContent(mind) ? (
+                  <ThoughtStream mind={mind} live />
+                ) : (
+                  <div className="mind mind-live">
+                    <div className="mind-live-bar" />
+                    <div className="mind-head">
+                      <span className="status-pill" data-tone="busy">
+                        <span className="dot dot-pulse" />
+                        Starting
+                      </span>
+                      <span className="mono text-[10.5px] text-faint">Pipeline starting…</span>
+                    </div>
+                  </div>
+                )}
+                {mind.completed && mind.replyText && (
+                  <motion.div
+                    initial={{ opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.25 }}
+                    className="msg-row msg-row-assistant"
+                  >
+                    <div className="msg-assistant-wrap">
+                      <div className="flex items-center gap-2 px-0.5">
+                        <MinaMark className="h-4 w-4 rounded-sm" />
+                        <span className="serif text-[13px] text-secondary">Mina</span>
+                      </div>
+                      <div className="msg-assistant-card pl-6">
+                        {renderMessageBody(mind.replyText)}
+                      </div>
+                    </div>
+                  </motion.div>
+                )}
+              </div>
+            )}
+
+            {error && <div className="alert alert-error">{error}</div>}
+
+            <div ref={bottomRef} />
+          </div>
+        </div>
+
+        {/* Floating Composer Dock */}
+        <div className="composer-dock">
+          <div className="mx-auto max-w-3xl space-y-2">
+            <div className="composer">
+              <textarea
+                ref={textareaRef}
+                value={input}
+                onChange={(e) => {
+                  setInput(e.target.value)
+                  autoResize()
+                }}
+                onKeyDown={onKeyDown}
+                placeholder={
+                  sending ? 'Mina is formulating a response…' : 'Message Mina…'
+                }
+                rows={1}
+                disabled={sending}
+                className="field-area"
+                aria-label="Message Mina"
+              />
+              <button
+                type="button"
+                className="btn btn-primary h-9 w-9 p-0 rounded-xl shrink-0 mb-0.5"
+                onClick={() => void send()}
+                disabled={sending || !input.trim()}
+                aria-label="Send message"
+                title="Send (Enter)"
+              >
+                {sending ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                ) : (
+                  <ArrowUp className="h-4 w-4" aria-hidden />
+                )}
+              </button>
+            </div>
+            <div className="flex items-center justify-between px-1 text-[10.5px] mono text-faint">
+              <span>Enter to send · Shift+Enter for newline</span>
+              <span className="flex items-center gap-1.5">
+                <span
+                  className="dot"
+                  style={{
+                    width: 5,
+                    height: 5,
+                    color: connected ? 'var(--success)' : 'var(--danger)',
+                  }}
+                />
+                {connected ? 'live stream' : 'reconnecting'}
+              </span>
             </div>
           </div>
-        </section>
+        </div>
+      </section>
+
+      {/* Right Live Context Rail (xl+, toggleable from header) */}
+      {chrome?.rightRailOpen && (
+        <LiveContextRail
+          state={chrome.state}
+          sceneRevision={sceneRevision}
+          onOpenScene={chrome.openScene}
+          onOpenTools={chrome.openTools}
+        />
+      )}
     </div>
   )
 }

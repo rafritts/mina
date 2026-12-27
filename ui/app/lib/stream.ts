@@ -1,10 +1,16 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
+import type { BodyStateData, SceneSnapshot } from './api'
 
 // --- Event payload types (matching stream_bus.emit in the backend) ---
 
-export interface StateSnapshotEvent {
+interface BaseEvent {
+  ts?: number
+  trace_id?: string
+}
+
+export interface StateSnapshotEvent extends BaseEvent {
   type: 'state_snapshot'
   payload: {
     chemicals: Record<string, number>
@@ -14,7 +20,7 @@ export interface StateSnapshotEvent {
   }
 }
 
-export interface DeltaEvent {
+export interface DeltaEvent extends BaseEvent {
   type: 'delta'
   payload: {
     source: string
@@ -24,48 +30,54 @@ export interface DeltaEvent {
   }
 }
 
-export interface StimulusLandEvent {
+export interface StimulusLandEvent extends BaseEvent {
   type: 'stimulus_land'
   payload: { preview: string }
 }
 
-export interface StageEvent {
+export interface StageEvent extends BaseEvent {
   type: 'stage'
   payload: { stage: string; label: string }
 }
 
-export interface EncoderEvent {
+export interface EncoderEvent extends BaseEvent {
   type: 'encoder'
   payload: {
     preview: string
     axes?: Record<string, unknown>
-    /** Class-1 phasic deltas in nM, after chemistry function (may be empty). */
     deltas?: Record<string, number>
     relationship_modifier?: number
+    degraded?: boolean
   }
 }
 
-export interface ContextPillarEvent {
+export interface BodyStateEvent extends BaseEvent {
+  type: 'body_state'
+  payload: BodyStateData
+}
+
+export interface ContextPillarEvent extends BaseEvent {
   type: 'context_pillar'
   payload: {
     social_context: string
     urgency: string
     notable: string | null
     situational_summary: string
+    degraded?: boolean
   }
 }
 
-export interface RagHitEvent {
+export interface RagHitEvent extends BaseEvent {
   type: 'rag_hit'
   payload: { index: number; excerpt: string; bucket: string }
 }
 
-export interface KagSelectionEvent {
+export interface KagSelectionEvent extends BaseEvent {
   type: 'kag_selection'
   payload: { filename: string; excerpt: string }
 }
 
-export interface EmotionPillarEvent {
+export interface EmotionPillarEvent extends BaseEvent {
   type: 'emotion_pillar'
   payload: {
     dominant_affect: string
@@ -77,10 +89,13 @@ export interface EmotionPillarEvent {
     emotional_response_texturing: string
     emotional_summary?: string
     somatic?: string
+    attention_bias?: string
+    effort_budget?: string
+    degraded?: boolean
   }
 }
 
-export interface ReasoningEvent {
+export interface ReasoningEvent extends BaseEvent {
   type: 'reasoning'
   payload: {
     approach: string
@@ -88,10 +103,16 @@ export interface ReasoningEvent {
     internal_reaction: string
     lead_with?: string
     strategy_rationale?: string
+    degraded?: boolean
   }
 }
 
-export interface ResponseCompleteEvent {
+export interface SceneUpdateEvent extends BaseEvent {
+  type: 'scene_update'
+  payload: Partial<SceneSnapshot>
+}
+
+export interface ResponseCompleteEvent extends BaseEvent {
   type: 'response_complete'
   payload: {
     text: string
@@ -100,7 +121,7 @@ export interface ResponseCompleteEvent {
   }
 }
 
-export interface TurnStatusEvent {
+export interface TurnStatusEvent extends BaseEvent {
   type: 'turn_status'
   payload: {
     status: 'idle' | 'running' | 'error' | string
@@ -110,7 +131,7 @@ export interface TurnStatusEvent {
   }
 }
 
-export interface TickObsEvent {
+export interface TickObsEvent extends BaseEvent {
   type: 'tick_obs'
   payload: Record<string, unknown>
 }
@@ -121,11 +142,13 @@ export type StreamEvent =
   | StimulusLandEvent
   | StageEvent
   | EncoderEvent
+  | BodyStateEvent
   | ContextPillarEvent
   | RagHitEvent
   | KagSelectionEvent
   | EmotionPillarEvent
   | ReasoningEvent
+  | SceneUpdateEvent
   | ResponseCompleteEvent
   | TurnStatusEvent
   | TickObsEvent
@@ -146,12 +169,17 @@ export interface TurnMind {
   stage: PillarStageId | null
   stageLabel: string | null
   stimulus: string | null
-  /** Amygdala encoder axes/flags — drives chemistry, not raw nM levels */
   encoder: EncoderEvent['payload'] | null
+  body?: BodyStateData | null
   emotion: EmotionPillarEvent['payload'] | null
   memory: { type: 'rag' | 'kag'; text: string; bucket?: string }[]
   context: ContextPillarEvent['payload'] | null
   reasoning: ReasoningEvent['payload'] | null
+  scene?: Partial<SceneSnapshot> | null
+  replyText?: string | null
+  startedAt?: number | null
+  completedAt?: number | null
+  stageTimes?: Record<string, number>
   completed: boolean
   skipped: boolean
 }
@@ -162,15 +190,41 @@ export const EMPTY_TURN_MIND: TurnMind = {
   stageLabel: null,
   stimulus: null,
   encoder: null,
+  body: null,
   emotion: null,
   memory: [],
   context: null,
   reasoning: null,
+  scene: null,
+  replyText: null,
+  startedAt: null,
+  completedAt: null,
+  stageTimes: {},
   completed: false,
   skipped: false,
 }
 
+function eventMs(event: StreamEvent): number {
+  if (typeof event.ts === 'number' && Number.isFinite(event.ts) && event.ts > 0) {
+    return event.ts > 1e12 ? Math.round(event.ts) : Math.round(event.ts * 1000)
+  }
+  return Date.now()
+}
+
+function withStageTime(
+  existing: Record<string, number> | undefined,
+  stage: string | null | undefined,
+  ms: number,
+): Record<string, number> {
+  const next = { ...(existing ?? {}) }
+  if (stage && next[stage] == null) {
+    next[stage] = ms
+  }
+  return next
+}
+
 export function reduceTurnMind(prev: TurnMind, event: StreamEvent): TurnMind {
+  const ms = eventMs(event)
   switch (event.type) {
     case 'stimulus_land':
       return {
@@ -179,6 +233,8 @@ export function reduceTurnMind(prev: TurnMind, event: StreamEvent): TurnMind {
         stage: 'sense',
         stageLabel: 'Sensing',
         stimulus: event.payload.preview,
+        startedAt: ms,
+        stageTimes: { sense: ms },
       }
     case 'stage': {
       const stage = event.payload.stage as PillarStageId
@@ -187,28 +243,41 @@ export function reduceTurnMind(prev: TurnMind, event: StreamEvent): TurnMind {
         active: true,
         stage,
         stageLabel: event.payload.label,
+        startedAt: prev.startedAt ?? ms,
+        stageTimes: withStageTime(prev.stageTimes, stage, ms),
       }
     }
-    case 'encoder':
+    case 'encoder': {
+      const nextStage = prev.stage === 'sense' || prev.stage === null ? 'chemistry' : prev.stage
       return {
         ...prev,
         active: true,
         encoder: event.payload,
-        // Encoder lands just before chemistry stage; keep stage if already set
-        stage: prev.stage === 'sense' || prev.stage === null ? 'chemistry' : prev.stage,
+        stage: nextStage,
         stageLabel:
           prev.stage === 'sense' || prev.stage === null
             ? 'Chemistry settling'
             : prev.stageLabel,
+        stageTimes: withStageTime(prev.stageTimes, nextStage, ms),
       }
-    case 'emotion_pillar':
+    }
+    case 'body_state':
+      return {
+        ...prev,
+        active: true,
+        body: event.payload,
+      }
+    case 'emotion_pillar': {
+      const nextStage = prev.stage ?? 'feel'
       return {
         ...prev,
         active: true,
         emotion: event.payload,
-        stage: prev.stage ?? 'feel',
+        stage: nextStage,
         stageLabel: prev.stageLabel ?? 'Feeling',
+        stageTimes: withStageTime(prev.stageTimes, 'feel', ms),
       }
+    }
     case 'rag_hit':
       return {
         ...prev,
@@ -238,6 +307,7 @@ export function reduceTurnMind(prev: TurnMind, event: StreamEvent): TurnMind {
         context: event.payload,
         stage: prev.stage ?? 'situate',
         stageLabel: prev.stageLabel ?? 'Situating',
+        stageTimes: withStageTime(prev.stageTimes, 'situate', ms),
       }
     case 'reasoning':
       return {
@@ -246,15 +316,25 @@ export function reduceTurnMind(prev: TurnMind, event: StreamEvent): TurnMind {
         reasoning: event.payload,
         stage: prev.stage ?? 'decide',
         stageLabel: prev.stageLabel ?? 'Deciding',
+        stageTimes: withStageTime(prev.stageTimes, 'decide', ms),
+      }
+    case 'scene_update':
+      return {
+        ...prev,
+        active: true,
+        scene: event.payload,
       }
     case 'response_complete':
       return {
         ...prev,
         active: true,
         completed: true,
+        completedAt: ms,
         skipped: Boolean(event.payload.skipped),
+        replyText: event.payload.text || null,
         stage: 'speak',
         stageLabel: event.payload.skipped ? 'Silence' : 'Speaking',
+        stageTimes: withStageTime(prev.stageTimes, 'speak', ms),
       }
     default:
       return prev
@@ -266,7 +346,10 @@ export function reduceTurnMind(prev: TurnMind, event: StreamEvent): TurnMind {
 export function useStream(onEvent: (e: StreamEvent) => void): { connected: boolean } {
   const [connected, setConnected] = useState(false)
   const onEventRef = useRef(onEvent)
-  onEventRef.current = onEvent
+
+  useEffect(() => {
+    onEventRef.current = onEvent
+  }, [onEvent])
 
   useEffect(() => {
     let es: EventSource | null = null

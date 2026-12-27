@@ -1,8 +1,8 @@
+import { Loader2 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
 type Tone = 'loading' | 'empty' | 'error' | 'info'
 
-/** Hide a status-only fetch failure ("500:") behind a sentence a person can read. */
 export function offlineDetail(error: string | null | undefined, fallback: string): string {
   if (!error) return fallback
   const bare = error.trim()
@@ -10,10 +10,6 @@ export function offlineDetail(error: string | null | undefined, fallback: string
   return bare
 }
 
-/**
- * Shared empty, loading, and error block.
- * `bare` sits inside an existing surface; the default draws its own frame.
- */
 export function StateNotice({
   tone = 'empty',
   title,
@@ -35,7 +31,9 @@ export function StateNotice({
       data-tone={tone}
       role={tone === 'error' ? 'alert' : 'status'}
     >
-      {tone === 'loading' ? <span className="photo-spinner state-spinner" aria-hidden /> : null}
+      {tone === 'loading' ? (
+        <Loader2 className="h-4 w-4 animate-spin text-accent shrink-0 mt-0.5" aria-hidden />
+      ) : null}
       <div className="state-copy">
         <p className="state-title">{title}</p>
         {detail ? <p className="state-detail">{detail}</p> : null}
