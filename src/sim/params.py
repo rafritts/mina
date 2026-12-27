@@ -1,634 +1,486 @@
 """
-chemistry_params.py — centralized, data-only parameter table for the chemistry sim.
+params.py — centralized, data-only parameter table for Mina's Core 10 neurosim.
 
-Structure per chemical:
-  class              : 1 (fast NT), 2 (slow peptide), 3 (hormonal), 4 (scaffold)
-  tonic_setpoint     : resting baseline in working nM units
-  normalization_max  : nM corresponding to 10 on the decoder 0-10 scale
-  phasic_half_life_s : phasic decay half-life in seconds (Class 1/2 only)
-  tonic_decay_rate   : per-tick fraction by which tonic approaches setpoint
-  setpoint_adapt_rate: per-tick fraction of (tonic - setpoint) absorbed into setpoint
-  feedback_ceiling   : normalized headroom ceiling for source-side autoreceptor limit
-  pfc_regulation     : "none" | "weak" | "moderate" | "strong" (frontend regulation strength)
-  axis_weights       : {axis: weight} — Class 1 only; absent for Class 2/3/4
+All chemicals live on a single unified 0–10 physiological working scale
+(normalization_max = 10.0):
+  0   = depleted / absent
+  10  = natural physiological maximum (childbirth OT, acute trauma cortisol,
+        near-death epinephrine, forced-sleep adenosine)
+  >10 = reserved for pharmacological states
 
-No logic lives here. The chemistry function and tick are thin loops over this table.
-All concentration values are in working nM units grounded in published neuroscience ranges.
+Core 10 — every variable here is actively driven, biologically distinct, and
+wired into the interoceptive compiler. Additional chemicals (substance_p,
+vasopressin, dynorphin, ghrelin, cycle hormones, etc.) are intentionally held
+behind the Expansion Gate in docs/chemical_fidelity_tiers.md until a concrete
+behavioral gap justifies adding them.
 
-Decoder normalization anchors (what "10" means per chemical):
-  dopamine        — peak extrasynaptic tonic during intense sustained reward
-  serotonin       — elevated tonic during prolonged positive affect
-  norepinephrine  — intense arousal/stress tonic peak
-  epinephrine     — near-maximal peripheral response during acute fight-flight
-  cortisol        — acute trauma HPA peak
-  oxytocin        — childbirth/sustained bonding peak
-  endorphins      — marathon finish / severe injury peak
-  substance_p     — intense acute pain / grief peak
-  vasopressin     — peak during acute social stress / pair bond formation
-  crh             — acute HPA activation peak
-  orexin          — wakefulness peak in active, food-deprived state
-  adenosine       — maximal sleep pressure before involuntary sleep
-  estradiol       — ovulatory LH surge peak (cycle)
-  testosterone    — upper natural female range (activated/aroused)
-  progesterone    — mid-luteal peak
-  melatonin       — peak nocturnal secretion
-  bdnf            — after sustained positive social/exercise experience
-  prolactin       — satiation / refractory peak
-  ghrelin         — fasting peak before meal
-  anandamide      — runner's high / sustained exercise peak
-  npy             — intense stress activation peak
-  dynorphin       — peak dysphoric/opponent crash
-  glutamate       — scaffold max
-  gaba            — scaffold max
-  acetylcholine   — scaffold max
+Groups:
+  Monoamines (Class 1, fast NT)    : dopamine, serotonin, norepinephrine
+  Acute peripheral (Class 1 spike) : epinephrine
+  Bonding & comfort (Class 2 slow) : oxytocin, endorphins
+  Stress cascade (Class 3 slow)    : crh, cortisol
+  Sleep & clock (Class 2/3)        : adenosine, melatonin
 """
+from __future__ import annotations
 
 # ── Stability / control constants ─────────────────────────────────────────────
-# Tuned so a 24/7 wall-clock daemon does not walk into a death spiral.
 
-# Global scale on encoder→Class-1 deltas. Architecture target: one warm turn ≈ 0.5–1.5
-# norm units of DA, not a full-scale spike. Unscaled weights were ~6 DA norm / turn.
+# Global scale on encoder → Class-1 deltas. One warm turn ≈ 0.5–1.5 units of DA.
 EVENT_GAIN: float = 0.18
 
-# Adenosine accumulation per 10s tick while awake (nM into phasic reservoir).
-# ~0.07 → ≈16h from resting (norm≈2) to ceiling (norm≈10). Old value 0.5 maxed in ~4h.
-ADENOSINE_ACCUM_PER_TICK: float = 0.07
+# Adenosine accumulation per 10s tick while awake (into phasic wake reservoir).
+# 0.00105 / 10s → +6.0 units (resting 2.0 → sleep enter 8.0) in ~15.9 hours.
+ADENOSINE_ACCUM_PER_TICK: float = 0.00105
 
-# Auto-sleep thresholds (decoder 0–10 normalized).
-SLEEP_ENTER_ADENOSINE: float = 8.0   # fall asleep at/above this
-SLEEP_WAKE_ADENOSINE: float = 3.0    # wake at/below this after min sleep
-SLEEP_MIN_DURATION_S: float = 4 * 3600  # minimum continuous sleep (sim time via dt)
+# Auto-sleep thresholds on the 0–10 scale.
+SLEEP_ENTER_ADENOSINE: float = 8.0      # fall asleep at/above this
+SLEEP_WAKE_ADENOSINE: float = 3.0       # wake at/below this after min sleep
+SLEEP_MIN_DURATION_S: float = 4 * 3600  # minimum continuous sleep (sim time)
+SLEEP_CLEAR_HALF_LIFE_S: float = 4800.0 # ~80 min half-life while asleep
 
 # Setpoint adaptation: downward rate is this fraction of upward rate.
-# Stops transient opponent drag (e.g. adenosine) from ratcheting baselines permanently.
 SETPOINT_DOWN_SCALE: float = 0.10
 
-# Tonic cannot be opponent-drained below this fraction of the chemical's natural
-# tonic_setpoint. Old floor was 0.25 and became a sticky dead state.
+# Tonic cannot be opponent-drained below this fraction of natural tonic_setpoint.
 OPPONENT_TONIC_FLOOR_FRAC: float = 0.70
 
 # Setpoint hard floor as fraction of natural tonic_setpoint.
 SETPOINT_FLOOR_FRAC: float = 0.70
 
-# Total (tonic+phasic) hard cap as multiple of normalization_max. 1.0 = phys max.
+# Total (tonic + phasic) hard cap as multiple of normalization_max (10.0).
 CHEMICAL_TOTAL_CAP_MULT: float = 1.0
 
+# Legacy v1 normalization_max values for migrating older run/sim_state.json files
+# from mixed nM/pg/mL scales onto the unified 0–10 scale.
+LEGACY_NORM_MAX: dict[str, float] = {
+    "dopamine": 20.0,
+    "serotonin": 15.0,
+    "norepinephrine": 20.0,
+    "epinephrine": 5.0,
+    "oxytocin": 0.30,
+    "endorphins": 40.0,
+    "crh": 200.0,
+    "cortisol": 1200.0,
+    "adenosine": 500.0,
+    "melatonin": 250.0,
+}
 
-# ── Opponent processes (run each tick) ────────────────────────────────────────
+
+# ── Upstream neural drives (Class 2/3 event bridges) ──────────────────────────
 #
-# Format: (source_chemical, normalized_threshold, target_chemical, drag_per_tick_nM)
-# "If source normalized >= threshold, increase target's decay by drag_per_tick_nM per tick."
-# Drag is additive to normal phasic decay — pulls the target down continuously.
-# Opponents hit phasic first; tonic only down to OPPONENT_TONIC_FLOOR_FRAC.
+# Peptides and stress hormones do not jump instantaneously on a single message,
+# nor are they driven by generic dopamine. Specific perceptual pathways excite
+# decaying upstream neural drives (minutes timescale), which tick() integrates
+# smoothly into oxytocin, endorphins, and CRH → cortisol.
+#
+# Format per drive:
+#   half_life_s   : exponential decay half-life in seconds
+#   axis_weights  : encoder axes that excite this drive
+#   relational    : if True, scales with stake_probability(rel_mod, turn_depth)
+#   directed_only : if True, halved when directed_at_mina is False
+#   gain          : scaling from weighted encoder axes into 0–10 drive space
+
+DRIVE_PARAMS: dict[str, dict] = {
+    "social_bonding": {
+        "half_life_s": 300.0,   # 5 min sustained closeness window
+        "relational": True,
+        "directed_only": True,
+        "gain": 0.38,
+        "axis_weights": {
+            "bonding": 0.75,
+            "romance": 0.55,
+        },
+    },
+    "hedonic_comfort": {
+        "half_life_s": 300.0,   # 5 min liking/warmth window
+        "relational": False,
+        "directed_only": False,
+        "gain": 0.32,
+        "axis_weights": {
+            "reward":  0.55,
+            "bonding": 0.45,
+            "romance": 0.30,
+        },
+    },
+    "social_pain": {
+        "half_life_s": 480.0,   # 8 min sting/withdrawal window
+        "relational": True,
+        "directed_only": True,
+        "gain": 0.38,
+        "axis_weights": {
+            "social_threat": 0.65,
+            "loss":          0.75,
+            "shame":         0.55,
+        },
+    },
+    "threat_load": {
+        "half_life_s": 420.0,   # 7 min threat/stress pathway to PVN/CRH
+        "relational": False,    # physical threat lands even from strangers
+        "directed_only": False,
+        "gain": 0.34,
+        "axis_weights": {
+            "threat":        0.85,
+            "social_threat": 0.60,
+            "loss":          0.55,
+            "shame":         0.45,
+            "aversion":      0.35,
+        },
+    },
+}
+
+# Encoder axes that require relational stake (strangers shouldn't hijack deep
+# bonding/grief chemistry; physical threat/novelty/reward still register).
+RELATIONAL_AXES: frozenset[str] = frozenset({
+    "bonding",
+    "romance",
+    "social_threat",
+    "loss",
+    "shame",
+})
+
+
+# ── Drive → Class 2 peptide integration (run each tick) ──────────────────────
+#
+# Each tick: when drive > threshold, target.phasic accumulates smoothly (with
+# autoreceptor headroom). Separate from Class 1 monoamines so trivia excitement
+# never fabricates oxytocin and happy arousal never triggers stress cortisol.
+
+DRIVE_ACCUMULATION: dict[str, dict] = {
+    "oxytocin": {
+        "drive": "social_bonding",
+        "threshold": 0.5,
+        "rate_per_tick": 0.024,  # ~10s tick; builds over 10–30m of real warmth
+    },
+    "endorphins": {
+        "drive": "hedonic_comfort",
+        "threshold": 0.7,
+        "rate_per_tick": 0.018,  # slow liking/warmth glow
+    },
+}
+
+# Social pain causes endogenous opioid withdrawal (endorphin dip) and softens
+# active oxytocin surges.
+SOCIAL_PAIN_EFFECTS: dict[str, float] = {
+    "threshold": 0.7,
+    "endorphin_drag_per_tick": 0.024,
+    "oxytocin_drag_per_tick":  0.015,
+    "endorphin_floor_frac":    0.55,  # allows genuine ache below resting floor
+}
+
+
+# ── HPA stress cascade (threat_load → CRH → cortisol) ────────────────────────
+#
+# CRH responds in minutes (anticipatory unease/dread).
+# Cortisol follows with a 15–30 minute lag and clears with a ~90 min half-life.
+
+HPA: dict[str, float] = {
+    "crh_drive_threshold":     0.9,    # threat_load drive threshold (0–10)
+    "crh_rise_per_tick":       0.042,  # per 10s tick per unit excess drive
+    "cortisol_crh_threshold":  2.8,    # CRH total (0–10) needed to drive cortisol
+    "cortisol_rise_per_tick":  0.015,  # slow HPA lag (~20–30m to climb)
+}
+
+
+# ── Opponent processes (run each tick, 0–10 units per 10s tick) ──────────────
+#
+# Format: (source_chemical, threshold_0_10, target_chemical, drag_per_tick)
+# When source >= threshold, continuously pulls target down (phasic first, then
+# tonic down to OPPONENT_TONIC_FLOOR_FRAC of natural setpoint).
 
 OPPONENT_PROCESSES: list[tuple[str, float, str, float]] = [
-    # Cortisol suppresses bonding chemicals during sustained stress
-    ("cortisol",    4.0, "oxytocin",   0.008),
-    ("cortisol",    5.0, "serotonin",  0.020),
-    ("cortisol",    4.0, "endorphins", 0.015),
-    # 5-HT ↔ DA mutual regulation (bidirectional, asymmetric)
-    ("serotonin",   6.0, "dopamine",   0.010),
-    ("dopamine",    7.0, "serotonin",  0.008),
-    # Endorphin/dynorphin opponent (kappa-opioid rebound)
-    ("endorphins",  5.0, "dynorphin",  0.020),
-    ("dynorphin",   4.0, "endorphins", 0.015),
-    # Substance P drives cortisol and suppresses endorphins
-    ("substance_p", 4.0, "endorphins", 0.012),
-    # Adenosine suppresses dopamine and NE during sleep pressure buildup
-    # (milder than original — suppression is felt, not baseline-erasing)
-    ("adenosine",   6.0, "dopamine",   0.006),
-    ("adenosine",   7.0, "norepinephrine", 0.005),
-    # Orexin suppresses adenosine (wakefulness opposes sleep pressure)
-    ("orexin",      5.0, "adenosine",  0.015),
+    # Sustained stress suppresses warmth, mood stability, and comfort
+    ("cortisol",   4.5, "oxytocin",       0.008),
+    ("cortisol",   5.0, "serotonin",      0.008),
+    ("cortisol",   4.5, "endorphins",     0.008),
+    # Safe bonding warmth actively buffers acute stress / anxiety (oxytocin anxiolysis)
+    ("oxytocin",   3.2, "crh",            0.016),
+    ("oxytocin",   4.0, "cortisol",       0.006),
+    # 5-HT ↔ DA mutual regulation (asymmetric)
+    ("serotonin",  6.5, "dopamine",       0.006),
+    ("dopamine",   7.5, "serotonin",      0.005),
+    # Sleep pressure gently dulls drive and alertness
+    ("adenosine",  6.0, "dopamine",       0.005),
+    ("adenosine",  6.5, "norepinephrine", 0.005),
 ]
 
 
-# ── Class 2 accumulation — sustained Class 1 → slow peptide buildup ───────────
-#
-# Format: {target_chemical: {"drivers": {source: weight}, "threshold": float, "rate_nM_per_tick": float}}
-# Each tick: if weighted sum of driver normalized values > threshold, accumulate at rate.
-# Totals are hard-capped at normalization_max (see tick).
+# ── Circadian rhythms (sinusoidal offset on the 0–10 scale) ──────────────────
 
-CLASS2_ACCUMULATION: dict[str, dict] = {
-    "oxytocin": {
-        # Warm/rewarding Class 1 elevation → OT buildup over many messages.
-        # Threshold 3.5 so chatbot-scale Class 1 (post EVENT_GAIN) still accumulates;
-        # hard cap at normalization_max prevents the old OT→120 runaway.
-        "drivers": {"dopamine": 0.40, "serotonin": 0.30, "norepinephrine": 0.10},
-        "threshold": 3.5,
-        "rate_nM_per_tick": 0.0025,
-    },
-    "endorphins": {
-        # Reward + bonding Class 1 → endorphin accumulation
-        "drivers": {"dopamine": 0.35, "serotonin": 0.25, "norepinephrine": 0.20},
-        "threshold": 4.0,
-        "rate_nM_per_tick": 0.020,
-    },
-    "substance_p": {
-        # Threat + social pain axis (proxied by NE and CRH levels) → substance P
-        "drivers": {"norepinephrine": 0.40, "epinephrine": 0.30, "cortisol": 0.15},
-        "threshold": 4.0,
-        "rate_nM_per_tick": 0.010,
-    },
-    "vasopressin": {
-        # Deep bonding + oxytocin co-release → vasopressin (pair bonding signal)
-        "drivers": {"oxytocin": 0.50, "dopamine": 0.20},
-        "threshold": 4.0,
-        "rate_nM_per_tick": 0.002,
-    },
-    "dynorphin": {
-        # High endorphin states → dynorphin opponent process buildup
-        "drivers": {"endorphins": 0.70},
-        "threshold": 5.5,
-        "rate_nM_per_tick": 0.015,
-    },
-    "npy": {
-        # Stress-induced neuropeptide Y (resilience buffer) — rises under sustained cortisol
-        "drivers": {"cortisol": 0.50, "norepinephrine": 0.30},
-        "threshold": 4.5,
-        "rate_nM_per_tick": 0.010,
-    },
-}
-
-
-# ── HPA cascade parameters ─────────────────────────────────────────────────────
-# CRH accumulates from sustained NE/epinephrine (threat axis).
-# Cortisol rises from sustained CRH elevation (30-min lag modeled as slow rate).
-
-HPA: dict = {
-    # Compared against *normalized* NE + 0.5*epi (0–10 scale), not raw nM.
-    "crh_driver_threshold_normalized": 6.0,
-    "crh_accumulation_nM_per_s": 0.005,  # per second when NE above threshold
-    "crh_decay_half_life_s":     600,    # CRH clears in ~10 min without sustained drive
-    "cortisol_driver_threshold_normalized": 3.5,  # CRH normalized level → cortisol rise
-    "cortisol_rise_nM_per_s":    0.08,   # slow cortisol rise rate (30-min to peak)
-}
-
-
-# ── Circadian amplitudes (used in tick for time-of-day modulation) ─────────────
-# Format: {chemical: {"peak_hour": float, "amplitude_nM": float}}
-# Adds a sinusoidal offset to tonic level based on hour of day.
-
-CIRCADIAN: dict[str, dict] = {
+CIRCADIAN: dict[str, dict[str, float]] = {
     "cortisol": {
-        "peak_hour": 8.0,       # CAR (cortisol awakening response) peaks ~8am
-        "amplitude_nM": 200.0,  # morning vs evening swing
+        "peak_hour": 8.0,    # Cortisol Awakening Response (~8am peak, ~8pm trough)
+        "amplitude": 1.4,    # ~3.6 morning vs ~0.8 evening around 2.2 setpoint
     },
     "melatonin": {
-        "peak_hour": 2.0,       # nocturnal peak ~2am
-        "amplitude_nM": 80.0,
-    },
-    "orexin": {
-        "peak_hour": 14.0,      # wakefulness peak in early afternoon
-        "amplitude_nM": 80.0,
+        "peak_hour": 2.0,    # Nocturnal peak ~2am, daytime floor ~0
+        "amplitude": 3.2,
     },
     "serotonin": {
-        "peak_hour": 12.0,      # mild diurnal rhythm, peaks midday
-        "amplitude_nM": 1.0,
+        "peak_hour": 12.0,   # Mild diurnal tone, peaks midday
+        "amplitude": 0.4,
     },
 }
 
 
-# ── Big 5 → setpoint multipliers ──────────────────────────────────────────────
-# Applied at sim init to compute effective tonic_setpoint for each chemical.
-# Format: {trait: {chemical: {param: scale_factor}}}
-# scale_factor is applied as: effective = base * (1 + trait_fraction * scale_factor)
-# where trait_fraction = (trait_value - 50) / 50  (centered at 50, range -1 to +1)
+# ── Big 5 personality biases (every entry is actively wired) ─────────────────
+#
+# Applied as: effective = base * (1 + trait_frac * scale)
+# where trait_frac = (trait_value - 50) / 50  in [-1, +1].
 
 BIG5_SETPOINT_BIAS: dict[str, dict[str, float]] = {
-    # Neuroticism — high N → lower 5-HT baseline, higher cortisol, more NE reactivity
     "neuroticism": {
-        "serotonin":      -0.30,   # high N → depressed 5-HT setpoint
-        "cortisol":       +0.25,   # high N → elevated cortisol setpoint
-        "norepinephrine": +0.15,   # high N → slightly elevated NE setpoint
-        "dopamine":       -0.10,   # high N → slightly lower DA setpoint
+        "serotonin":      -0.25,  # lower mood stability baseline
+        "cortisol":       +0.20,  # slightly higher resting HPA tone
+        "crh":            +0.15,  # easier anticipatory tension
+        "norepinephrine": +0.15,  # higher baseline vigilance
+        "dopamine":       -0.08,
     },
-    # Extraversion — high E → higher DA and oxytocin setpoints
     "extraversion": {
-        "dopamine":   +0.25,   # high E → higher tonic DA
-        "serotonin":  +0.10,
-        "oxytocin":   +0.15,   # high E → higher OT (social reward baseline)
+        "dopamine":   +0.20,
+        "serotonin":  +0.08,
+        "oxytocin":   +0.15,
     },
-    # Agreeableness — high A → higher OT, lower substance P
     "agreeableness": {
-        "oxytocin":    +0.20,
-        "substance_p": -0.15,
-        "serotonin":   +0.10,
+        "oxytocin":   +0.20,
+        "serotonin":  +0.10,
     },
-    # Conscientiousness — high C → more stable setpoints (model as slightly higher 5-HT)
     "conscientiousness": {
-        "serotonin":  +0.15,
-        "cortisol":   -0.10,   # high C → slightly lower chronic cortisol
+        "serotonin":  +0.12,
+        "cortisol":   -0.10,
     },
-    # Openness — high O → higher DA novelty response (encoded in axis weights below)
     "openness": {
-        "dopamine":  +0.10,
-        "anandamide": +0.10,
+        "dopamine":   +0.10,
     },
 }
 
-# Per-chemical gain multiplier from neuroticism (higher N → larger phasic spikes)
+# Phasic gain bias on Class 1 neurotransmitters.
 BIG5_GAIN_BIAS: dict[str, dict[str, float]] = {
     "neuroticism": {
-        "norepinephrine": +0.30,  # high N → NE overreacts
+        "norepinephrine": +0.30,
         "epinephrine":    +0.25,
-        "serotonin":      -0.15,  # high N → 5-HT less able to dampen spikes
-        "cortisol":       +0.20,
+        "serotonin":      -0.15,
     },
     "openness": {
-        "dopamine":       +0.20,  # high O → bigger DA novelty spikes
+        "dopamine":       +0.20,
     },
 }
 
-# Axis weight scaling from Big 5 (applied to novelty/bonding/etc. weights)
+# Axis weight bias on Class 1 neurotransmitters.
 BIG5_AXIS_BIAS: dict[str, dict[str, dict[str, float]]] = {
     "openness": {
-        "dopamine": {"novelty": +0.20},
+        "dopamine": {"novelty": +0.25},
     },
     "neuroticism": {
-        "norepinephrine": {"threat": +0.15, "social_threat": +0.15},
+        "norepinephrine": {"threat": +0.15, "social_threat": +0.20},
         "epinephrine":    {"threat": +0.20},
     },
+}
+
+# Upstream drive gain bias for Class 2/3 pathways (actually wired — not dead!).
+BIG5_DRIVE_BIAS: dict[str, dict[str, float]] = {
     "agreeableness": {
-        "oxytocin":       {"bonding": +0.15},
-        "substance_p":    {"social_threat": -0.15},
+        "social_bonding": +0.20,
+    },
+    "neuroticism": {
+        "threat_load": +0.25,
+        "social_pain": +0.25,
+    },
+    "conscientiousness": {
+        "threat_load": -0.10,
     },
 }
 
 
-# ── PFC frontend regulation strength → multiplier ─────────────────────────────
-# raw_delta * pfc_factor (0-1; lower = more regulation)
-# Neuroticism scales this DOWN (weaker regulation at high N).
+# ── PFC frontend regulation (subcortical dampening on Class 1) ───────────────
+# Lower base factor = stronger top-down brake. High neuroticism weakens it;
+# high conscientiousness modestly reinforces it.
 
 PFC_REGULATION_BASE: dict[str, float] = {
-    "none":     1.00,   # no regulation
-    "weak":     0.85,   # DA — lightly modulated
-    "moderate": 0.65,   # 5-HT — moderate dampening
-    "strong":   0.45,   # NE, epinephrine — heavy top-down control
+    "none":     1.00,
+    "weak":     0.85,  # dopamine
+    "moderate": 0.65,  # serotonin
+    "strong":   0.45,  # norepinephrine, epinephrine
 }
 
 
-# ── Main chemical parameter table ─────────────────────────────────────────────
-#
-# Class 1 — fast neurotransmitters (encoder deltas applied directly)
-# Class 2 — slow peptides (tick-only accumulation)
-# Class 3 — hormonal / very slow (tick-only, cascade-driven)
-# Class 4 — scaffolds (named scalar only, minimal dynamics)
+# ── Core 10 chemical parameter table (unified 0–10 physiological scale) ──────
 
 CHEMICAL_PARAMS: dict[str, dict] = {
-
     # ── CLASS 1: Fast neurotransmitters ────────────────────────────────────
 
     "dopamine": {
         "class": 1,
-        "grade": "A",
-        "tonic_setpoint": 8.0,       # nM; NAc/striatum extracellular tonic (dark cycle mean)
-        "normalization_max": 20.0,    # nM → 10; intense reward tonic peak
-        "phasic_half_life_s": 60,     # DAT reuptake; seconds-to-minutes
-        "tonic_decay_rate": 0.025,    # per-tick fraction toward setpoint
+        "group": "monoamines",
+        "role": "wanting, motivation, curiosity, reward prediction",
+        "tonic_setpoint": 4.0,
+        "normalization_max": 10.0,
+        "phasic_half_life_s": 60.0,
+        "tonic_decay_rate": 0.025,
         "setpoint_adapt_rate": 0.0005,
-        "feedback_ceiling": 0.85,
+        "feedback_ceiling": 8.5,
         "pfc_regulation": "weak",
         "axis_weights": {
-            "reward":       0.65,
-            "novelty":      0.45,
-            "bonding":      0.15,
-            "arousal":      0.10,
-            "romance":       0.30,
-            "loss":        -0.20,
-            "threat":      -0.05,
-            "aversion":    -0.10,
+            "reward":   0.65,
+            "novelty":  0.45,
+            "romance":  0.30,
+            "bonding":  0.15,
+            "arousal":  0.10,
+            "loss":    -0.25,
+            "threat":  -0.08,
+            "aversion":-0.15,
         },
     },
 
     "serotonin": {
         "class": 1,
-        "grade": "A",
-        "tonic_setpoint": 6.0,        # nM; dorsal raphe projection areas
-        "normalization_max": 15.0,
-        "phasic_half_life_s": 90,      # SERT reuptake; slightly slower than DA
+        "group": "monoamines",
+        "role": "mood stability, patience, emotional floor",
+        "tonic_setpoint": 4.0,
+        "normalization_max": 10.0,
+        "phasic_half_life_s": 90.0,
         "tonic_decay_rate": 0.020,
-        "setpoint_adapt_rate": 0.0003, # 5-HT1A autoreceptor adaptation is slow
-        "feedback_ceiling": 0.80,
+        "setpoint_adapt_rate": 0.0003,
+        "feedback_ceiling": 8.0,
         "pfc_regulation": "moderate",
+        "circadian_driven": True,
         "axis_weights": {
-            "reward":        0.40,
-            "bonding":       0.30,
-            "arousal":      -0.05,  # 5-HT mildly opposes NE arousal
-            "loss":         -0.30,
-            "aversion":     -0.20,
-            "shame":        -0.15,
-            "social_threat":-0.20,
+            "reward":        0.38,
+            "bonding":       0.32,
+            "arousal":      -0.04,
+            "loss":         -0.35,
+            "social_threat":-0.28,
+            "aversion":     -0.22,
+            "shame":        -0.22,
         },
     },
 
     "norepinephrine": {
         "class": 1,
-        "grade": "A",
-        "tonic_setpoint": 3.0,        # nM; LC projection areas
-        "normalization_max": 20.0,    # peak during intense arousal/stress
-        "phasic_half_life_s": 45,     # NET reuptake; fast
+        "group": "monoamines",
+        "role": "alertness, focus, vigilance (non-valenced arousal)",
+        "tonic_setpoint": 2.0,
+        "normalization_max": 10.0,
+        "phasic_half_life_s": 45.0,
         "tonic_decay_rate": 0.030,
         "setpoint_adapt_rate": 0.0005,
-        "feedback_ceiling": 0.80,
+        "feedback_ceiling": 8.0,
         "pfc_regulation": "strong",
         "axis_weights": {
+            "arousal":       0.65,
             "threat":        0.60,
             "social_threat": 0.35,
-            "arousal":       0.70,
-            "novelty":       0.20,
-            "romance":        0.15,
-            "loss":          0.15,  # NE also rises with loss/grief
+            "novelty":       0.22,
+            "romance":       0.18,
+            "loss":          0.18,
         },
     },
 
     "epinephrine": {
         "class": 1,
-        "grade": "B",
-        "tonic_setpoint": 0.3,        # nM; resting plasma (~160 pg/mL ≈ 0.87 nM, but CNS tonic is lower)
-        "normalization_max": 5.0,     # acute panic / near-death; ~2750 pg/mL
-        "phasic_half_life_s": 120,    # plasma clearance; slower than CNS monoamines
+        "group": "stress",
+        "role": "acute peripheral adrenaline spike on high-stakes shifts",
+        "tonic_setpoint": 0.6,
+        "normalization_max": 10.0,
+        "phasic_half_life_s": 120.0,
         "tonic_decay_rate": 0.040,
         "setpoint_adapt_rate": 0.0008,
-        "feedback_ceiling": 0.75,
+        "feedback_ceiling": 7.5,
         "pfc_regulation": "strong",
         "axis_weights": {
-            "threat":        0.80,
-            "arousal":       0.40,
+            "threat":        0.75,
+            "arousal":       0.30,
             "social_threat": 0.20,
-            "romance":        0.20,
+            "romance":       0.15,
             "loss":          0.15,
         },
     },
 
-    # ── CLASS 2: Slow peptides ────────────────────────────────────────────
+    # ── CLASS 2: Slow peptides & homeostatic sleep pressure ────────────────
 
     "oxytocin": {
         "class": 2,
-        "grade": "A",
-        "tonic_setpoint": 0.015,     # nM; CSF resting (~17 pg/mL ≈ 0.017 nM)
-        "normalization_max": 0.30,   # nM; childbirth/sustained bonding peak
-        "phasic_half_life_s": 600,   # slower degradation than monoamines
+        "group": "bonding",
+        "role": "social warmth, bonding, trust, anxiolysis",
+        "tonic_setpoint": 0.8,
+        "normalization_max": 10.0,
+        "phasic_half_life_s": 600.0,
         "tonic_decay_rate": 0.010,
         "setpoint_adapt_rate": 0.0002,
-        "feedback_ceiling": 0.80,
-        "pfc_regulation": "none",    # OT does not receive PFC frontend regulation
+        "feedback_ceiling": 8.0,
+        "pfc_regulation": "none",
     },
 
     "endorphins": {
         "class": 2,
-        "grade": "A",
-        "tonic_setpoint": 2.5,       # nM; resting CSF β-endorphin
-        "normalization_max": 40.0,   # nM; marathon finish / severe pain (CNS endorphin estimate)
-        "phasic_half_life_s": 900,   # slow peptidase degradation
+        "group": "bonding",
+        "role": "hedonic comfort ('liking'), social pain buffer",
+        "tonic_setpoint": 1.5,
+        "normalization_max": 10.0,
+        "phasic_half_life_s": 900.0,
         "tonic_decay_rate": 0.008,
         "setpoint_adapt_rate": 0.0001,
-        "feedback_ceiling": 0.75,
+        "feedback_ceiling": 7.5,
         "pfc_regulation": "none",
-    },
-
-    "substance_p": {
-        "class": 2,
-        "grade": "B",
-        "tonic_setpoint": 0.10,      # nM; resting CSF substance P
-        "normalization_max": 3.0,    # nM; intense acute pain / social grief peak
-        "phasic_half_life_s": 600,
-        "tonic_decay_rate": 0.012,
-        "setpoint_adapt_rate": 0.0005,
-        "feedback_ceiling": 0.70,
-        "pfc_regulation": "none",
-    },
-
-    "vasopressin": {
-        "class": 2,
-        "grade": "B",
-        "tonic_setpoint": 0.8,       # nM; CSF AVP resting
-        "normalization_max": 12.0,   # nM; acute social stress / pair bond peak
-        "phasic_half_life_s": 1200,
-        "tonic_decay_rate": 0.008,
-        "setpoint_adapt_rate": 0.0001,
-        "feedback_ceiling": 0.80,
-        "pfc_regulation": "none",
-    },
-
-    "dynorphin": {
-        "class": 2,
-        "grade": "C",
-        "tonic_setpoint": 0.5,       # nM
-        "normalization_max": 5.0,
-        "phasic_half_life_s": 600,
-        "tonic_decay_rate": 0.012,
-        "setpoint_adapt_rate": 0.0005,
-        "feedback_ceiling": 0.75,
-        "pfc_regulation": "none",
-    },
-
-    "npy": {
-        "class": 2,
-        "grade": "C",
-        "tonic_setpoint": 10.0,      # nM; CSF NPY resting range
-        "normalization_max": 50.0,
-        "phasic_half_life_s": 3600,
-        "tonic_decay_rate": 0.005,
-        "setpoint_adapt_rate": 0.0001,
-        "feedback_ceiling": 0.80,
-        "pfc_regulation": "none",
-    },
-
-    "orexin": {
-        "class": 2,
-        "grade": "B",
-        "tonic_setpoint": 300.0,     # pg/mL (used directly; ~0.09 nM but kept in pg/mL for interpretability)
-        "normalization_max": 600.0,
-        "phasic_half_life_s": 3600,
-        "tonic_decay_rate": 0.005,
-        "setpoint_adapt_rate": 0.00005,
-        "feedback_ceiling": 0.85,
-        "pfc_regulation": "none",
-        "circadian_driven": True,
     },
 
     "adenosine": {
         "class": 2,
-        "grade": "B",
-        # Sleep-pressure model scale (SPEC-63 Phase 2): not literal CSF
-        # microdialysis. Tonic ~100 is the resting floor; phasic is the wake
-        # reservoir that climbs toward normalization_max (~500) over ~16h awake.
-        "tonic_setpoint": 100.0,
-        "normalization_max": 500.0,  # forced-sleep ceiling on the model scale
-        "phasic_half_life_s": 7200,  # clears slowly during wakefulness; fast during sleep
-        "tonic_decay_rate": 0.003,   # slow approach during wakefulness
-        "setpoint_adapt_rate": 0.00005,
-        "feedback_ceiling": 0.90,
-        "pfc_regulation": "none",
-        "sleep_pressure": True,      # tick accumulates with wakefulness
-    },
-
-    "anandamide": {
-        "class": 2,
-        "grade": "C",
-        "tonic_setpoint": 1.5,       # nM; plasma resting (brain is higher but unmeasured)
-        "normalization_max": 8.0,    # runner's high / sustained exercise
-        "phasic_half_life_s": 1800,
-        "tonic_decay_rate": 0.008,
-        "setpoint_adapt_rate": 0.0001,
-        "feedback_ceiling": 0.80,
-        "pfc_regulation": "none",
-    },
-
-    "ghrelin": {
-        "class": 2,
-        "grade": "C",
-        "tonic_setpoint": 400.0,     # pg/mL; fasted baseline
-        "normalization_max": 1200.0, # pre-meal peak during extended fast
-        "phasic_half_life_s": 1800,
-        "tonic_decay_rate": 0.010,
-        "setpoint_adapt_rate": 0.0002,
-        "feedback_ceiling": 0.85,
-        "pfc_regulation": "none",
-        "hunger_driven": True,
-    },
-
-    # ── CLASS 3: Hormonal / very slow ────────────────────────────────────
-
-    "cortisol": {
-        "class": 3,
-        "grade": "A",
-        "tonic_setpoint": 250.0,     # nM; diurnal mean (morning ~400, evening ~100)
-        "normalization_max": 1200.0, # nM; acute trauma HPA peak
-        "phasic_half_life_s": 5400,  # ~90 min plasma half-life
+        "group": "sleep",
+        "role": "homeostatic sleep pressure (builds awake, clears asleep)",
+        "tonic_setpoint": 2.0,
+        "normalization_max": 10.0,
+        "phasic_half_life_s": SLEEP_CLEAR_HALF_LIFE_S,
         "tonic_decay_rate": 0.003,
         "setpoint_adapt_rate": 0.00005,
-        "feedback_ceiling": 0.65,    # strong GR negative feedback
-        "pfc_regulation": "none",    # cortisol is not directly regulated by PFC frontend
-        "circadian_driven": True,
-        "hpa_target": True,          # rises from CRH cascade (tick handles)
+        "feedback_ceiling": 9.5,
+        "pfc_regulation": "none",
+        "sleep_pressure": True,
     },
+
+    # ── CLASS 3: Hormonal / circadian cascades ─────────────────────────────
 
     "crh": {
         "class": 3,
-        "grade": "B",
-        "tonic_setpoint": 30.0,      # pg/mL; resting CSF CRH
-        "normalization_max": 200.0,  # acute HPA activation
-        "phasic_half_life_s": 600,
+        "group": "stress",
+        "role": "anticipatory unease / HPA cascade trigger",
+        "tonic_setpoint": 1.5,
+        "normalization_max": 10.0,
+        "phasic_half_life_s": 600.0,
         "tonic_decay_rate": 0.015,
-        "setpoint_adapt_rate": 0.0005,
-        "feedback_ceiling": 0.70,
+        "setpoint_adapt_rate": 0.0004,
+        "feedback_ceiling": 7.0,
         "pfc_regulation": "none",
-        "hpa_cascade": True,         # drives cortisol rise (tick handles)
+        "hpa_cascade": True,
     },
 
-    "estradiol": {
+    "cortisol": {
         "class": 3,
-        "grade": "B",
-        "tonic_setpoint": 0.18,      # nM; follicular phase mean
-        "normalization_max": 1.5,    # nM; ovulatory LH surge peak
-        "phasic_half_life_s": 86400, # days-long dynamics
-        "tonic_decay_rate": 0.0002,
-        "setpoint_adapt_rate": 0.00001,
-        "feedback_ceiling": 0.90,
-        "pfc_regulation": "none",
-        "circadian_driven": False,
-    },
-
-    "testosterone": {
-        "class": 3,
-        "grade": "B",
-        "tonic_setpoint": 0.5,       # nM; typical female range
-        "normalization_max": 2.5,    # nM; upper natural female range (activated)
-        "phasic_half_life_s": 7200,
-        "tonic_decay_rate": 0.0005,
+        "group": "stress",
+        "role": "sustained stress hangover, allostatic load, morning CAR",
+        "tonic_setpoint": 2.2,
+        "normalization_max": 10.0,
+        "phasic_half_life_s": 5400.0,
+        "tonic_decay_rate": 0.003,
         "setpoint_adapt_rate": 0.00005,
-        "feedback_ceiling": 0.85,
+        "feedback_ceiling": 7.5,
         "pfc_regulation": "none",
-    },
-
-    "progesterone": {
-        "class": 3,
-        "grade": "C",
-        "tonic_setpoint": 2.0,       # nM; luteal baseline
-        "normalization_max": 50.0,   # nM; mid-luteal peak
-        "phasic_half_life_s": 86400,
-        "tonic_decay_rate": 0.0002,
-        "setpoint_adapt_rate": 0.00001,
-        "feedback_ceiling": 0.90,
-        "pfc_regulation": "none",
+        "circadian_driven": True,
+        "hpa_target": True,
     },
 
     "melatonin": {
         "class": 3,
-        "grade": "C",
-        # Working concentration units (displayed as nM). Historical comments
-        # said pg/mL; dynamics share one unit space with the rest of the sim.
-        "tonic_setpoint": 5.0,       # daytime low on the working scale
-        "normalization_max": 250.0,  # nocturnal peak on the working scale
-        "phasic_half_life_s": 1800,
+        "group": "sleep",
+        "role": "circadian night phase signal (wind-down, not exhaustion)",
+        "tonic_setpoint": 0.3,
+        "normalization_max": 10.0,
+        "phasic_half_life_s": 1800.0,
         "tonic_decay_rate": 0.005,
         "setpoint_adapt_rate": 0.00005,
-        "feedback_ceiling": 0.90,
+        "feedback_ceiling": 9.0,
         "pfc_regulation": "none",
         "circadian_driven": True,
     },
-
-    "bdnf": {
-        "class": 3,
-        "grade": "C",
-        "tonic_setpoint": 9.0,       # ng/mL; serum resting
-        "normalization_max": 25.0,
-        "phasic_half_life_s": 172800, # days
-        "tonic_decay_rate": 0.0001,
-        "setpoint_adapt_rate": 0.000001,
-        "feedback_ceiling": 0.90,
-        "pfc_regulation": "none",
-    },
-
-    "prolactin": {
-        "class": 3,
-        "grade": "C",
-        "tonic_setpoint": 8.0,       # ng/mL; resting female
-        "normalization_max": 80.0,   # satiation peak
-        "phasic_half_life_s": 3600,
-        "tonic_decay_rate": 0.003,
-        "setpoint_adapt_rate": 0.0001,
-        "feedback_ceiling": 0.80,
-        "pfc_regulation": "none",
-    },
-
-    # ── CLASS 4: Scaffolds ──────────────────────────────────────────────
-
-    "glutamate": {
-        "class": 4,
-        "grade": "D",
-        "tonic_setpoint": 2000.0,
-        "normalization_max": 8000.0,
-        "phasic_half_life_s": 5,
-        "tonic_decay_rate": 0.10,
-        "setpoint_adapt_rate": 0.001,
-        "feedback_ceiling": 0.90,
-        "pfc_regulation": "none",
-    },
-
-    "gaba": {
-        "class": 4,
-        "grade": "D",
-        "tonic_setpoint": 200.0,
-        "normalization_max": 800.0,
-        "phasic_half_life_s": 5,
-        "tonic_decay_rate": 0.10,
-        "setpoint_adapt_rate": 0.001,
-        "feedback_ceiling": 0.90,
-        "pfc_regulation": "none",
-    },
-
-    "acetylcholine": {
-        "class": 4,
-        "grade": "D",
-        "tonic_setpoint": 0.10,
-        "normalization_max": 2.0,
-        "phasic_half_life_s": 5,
-        "tonic_decay_rate": 0.10,
-        "setpoint_adapt_rate": 0.001,
-        "feedback_ceiling": 0.90,
-        "pfc_regulation": "none",
-    },
 }
+
+CORE_CHEMICALS: tuple[str, ...] = tuple(CHEMICAL_PARAMS.keys())

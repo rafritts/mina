@@ -1,16 +1,13 @@
 """
-Chemistry display labels — SPEC-63 Phase 3.
+Chemistry display labels — driven by the unified 0–10 physiological scale
+and gap vs circadian-adjusted setpoint.
 
-Canonical chip names for Control / admin. Driven by decoder-scale
-normalized 0–10 and gap (vs setpoint + circadian target), never by v1
-pg/mL plasma tables.
-
-Kinds (UI shorthand only — not tonic/phasic, not textbook neuroscience):
-  tone   — monoamine mood floor (DA, 5-HT, NE)
-  surge  — floor-is-normal-low (OT, epi, endorphins)
+Kinds (UI shorthand):
+  tone   — monoamine mood/arousal floor (dopamine, serotonin, norepinephrine)
+  surge  — floor-is-normal-low (oxytocin, epinephrine, endorphins)
   sleep  — adenosine sleep pressure
   clock  — melatonin absolute phase; cortisol gap-aware stress
-  generic — other chems: gap bands only
+  stress — crh anticipatory tension
 """
 from __future__ import annotations
 
@@ -27,23 +24,21 @@ class LabelResult(TypedDict):
     implication: str
 
 
-# ── Classification ────────────────────────────────────────────────────────────
-
 TONE = frozenset({"dopamine", "serotonin", "norepinephrine"})
 SURGE = frozenset({"oxytocin", "epinephrine", "endorphins"})
 SLEEP = frozenset({"adenosine"})
-# Melatonin: absolute norm (phase). Cortisol: gap-first (stress vs clock).
 CLOCK_ABSOLUTE = frozenset({"melatonin"})
 CLOCK_GAP = frozenset({"cortisol"})
+ANTICIPATORY = frozenset({"crh"})
 
 
-def _norm10(value_nM: float, norm_max: float) -> float:
+def _norm10(value: float, norm_max: float) -> float:
     if norm_max <= 0:
         return 0.0
-    return max(0.0, value_nM / norm_max * 10.0)
+    return max(0.0, value / norm_max * 10.0)
 
 
-def _target_nM(name: str, setpoint: float, hour: float | None = None) -> float:
+def _target(name: str, setpoint: float, hour: float | None = None) -> float:
     """Allostatic setpoint + current circadian offset (0 if not clock-driven)."""
     if hour is None:
         hour = _hour_of_day(time.time())
@@ -51,16 +46,11 @@ def _target_nM(name: str, setpoint: float, hour: float | None = None) -> float:
 
 
 def display_unit(name: str) -> str:
-    """Working unit string for API/UI. Melatonin shares the sim's working scale."""
-    # Sim dynamics treat all of these as the same working concentration space.
-    # Historical param comments may say pg/mL; display matches what the engine uses.
-    if name in CHEMICAL_PARAMS:
-        return "nM"
-    return "nM"
+    """Unified 0–10 physiological working scale."""
+    return "/10"
 
 
 def display_range(name: str) -> dict[str, float | str] | None:
-    """Slider min/max from CHEMICAL_PARAMS.normalization_max."""
     p = CHEMICAL_PARAMS.get(name)
     if not p:
         return None
@@ -71,10 +61,7 @@ def display_range(name: str) -> dict[str, float | str] | None:
     }
 
 
-# ── Band helpers ──────────────────────────────────────────────────────────────
-
 def _tone(name: str, gap: float, norm: float) -> LabelResult:
-    # Absolute floor: collapsed even if setpoint also crushed
     if norm < 0.5:
         if name == "dopamine":
             return {
@@ -209,7 +196,12 @@ def _tone(name: str, gap: float, norm: float) -> LabelResult:
 
 
 def _surge(name: str, gap: float, norm: float) -> LabelResult:
-    """Floor-is-normal-low. gap≈0 → RESTING, never isolation/relationship ladder."""
+    if gap <= -1.0 and name == "endorphins":
+        return {
+            "name": "ACHING",
+            "color": "warning",
+            "implication": "Below comfort floor — stung, raw, or hollow",
+        }
     if gap <= -2.0:
         return {
             "name": "LOW TONE",
@@ -232,7 +224,7 @@ def _surge(name: str, gap: float, norm: float) -> LabelResult:
         return {
             "name": "BASELINE",
             "color": "neutral",
-            "implication": "No particular glow — ordinary resting buffer",
+            "implication": "Ordinary resting comfort buffer",
         }
 
     if gap < 3.0:
@@ -265,7 +257,7 @@ def _surge(name: str, gap: float, norm: float) -> LabelResult:
             return {
                 "name": "SURGE",
                 "color": "warning",
-                "implication": "Acute fight-flight engagement",
+                "implication": "Acute adrenaline rush",
             }
         return {
             "name": "PLEASURE",
@@ -289,7 +281,7 @@ def _surge(name: str, gap: float, norm: float) -> LabelResult:
         return {
             "name": "HIGH",
             "color": "success",
-            "implication": "Euphoric lift — pain doesn't reach",
+            "implication": "Warm euphoric lift — pain doesn't reach",
         }
 
     return {
@@ -300,7 +292,6 @@ def _surge(name: str, gap: float, norm: float) -> LabelResult:
 
 
 def _sleep_pressure(norm: float) -> LabelResult:
-    """Absolute normalized bands; SLEEP_ENTER (8.0) sits in SLEEP ONSET."""
     if norm < 2.0:
         return {
             "name": "WELL RESTED",
@@ -325,7 +316,6 @@ def _sleep_pressure(norm: float) -> LabelResult:
             "color": "warning",
             "implication": "Noticeably tired — cognition dipping",
         }
-    # SLEEP_ENTER_ADENOSINE (8.0) sits in SLEEP ONSET, not mid-ALERT.
     if norm < max(8.5, SLEEP_ENTER_ADENOSINE + 0.5):
         return {
             "name": "SLEEP ONSET",
@@ -340,7 +330,6 @@ def _sleep_pressure(norm: float) -> LabelResult:
 
 
 def _melatonin(norm: float) -> LabelResult:
-    # Resting day ~0.2/10; night peak with offset can reach ~3–4/10 of max 250
     if norm < 0.5:
         return {
             "name": "DAYTIME",
@@ -357,29 +346,28 @@ def _melatonin(norm: float) -> LabelResult:
         return {
             "name": "WINDING DOWN",
             "color": "info",
-            "implication": "Melatonin rising — natural time to slow",
+            "implication": "Evening softness — natural time to slow",
         }
     if norm < 5.0:
         return {
-            "name": "DROWSY",
-            "color": "warning",
-            "implication": "Strong sleep signal — concentration costs more",
+            "name": "NIGHT PHASE",
+            "color": "info",
+            "implication": "Nocturnal circadian peak — inward, quiet",
         }
     if norm < 7.0:
         return {
             "name": "SLEEP ONSET",
             "color": "warning",
-            "implication": "Near peak melatonin — sleep imminent",
+            "implication": "Strong sleep timing signal",
         }
     return {
         "name": "PEAK",
         "color": "error",
-        "implication": "Melatonin at working maximum — deep night territory",
+        "implication": "Deep night circadian maximum",
     }
 
 
 def _cortisol(gap: float, norm: float) -> LabelResult:
-    # Gap is vs circadian target — on-clock trough/peak is not crisis
     if gap <= -2.5:
         return {
             "name": "LOW",
@@ -417,42 +405,44 @@ def _cortisol(gap: float, norm: float) -> LabelResult:
     }
 
 
-def _generic(gap: float, norm: float) -> LabelResult:
-    if norm < 0.3:
-        return {
-            "name": "FLOOR",
-            "color": "neutral",
-            "implication": "Near working floor",
-        }
-    if gap <= -2.0:
-        return {
-            "name": "LOW",
-            "color": "warning",
-            "implication": "Below her adapted baseline",
-        }
+def _crh(gap: float, norm: float) -> LabelResult:
     if abs(gap) < 1.5:
         return {
-            "name": "BASELINE",
+            "name": "QUIET",
             "color": "success",
-            "implication": "Near her adapted baseline",
+            "implication": "No anticipatory alarm",
         }
     if gap < 3.0:
         return {
-            "name": "ELEVATED",
-            "color": "info",
-            "implication": "Above baseline",
+            "name": "UNEASY",
+            "color": "warning",
+            "implication": "Anticipatory tension rising — braced",
         }
     if gap < 5.0:
         return {
-            "name": "HIGH",
-            "color": "warning",
-            "implication": "Well above baseline",
+            "name": "ALARMED",
+            "color": "error",
+            "implication": "Strong anticipatory dread — driving HPA cascade",
         }
     return {
-        "name": "PEAK",
-        "color": "warning",
-        "implication": "Near working ceiling",
+        "name": "ACUTE DREAD",
+        "color": "error",
+        "implication": "Peak CRH alarm signal",
     }
+
+
+def _generic(gap: float, norm: float) -> LabelResult:
+    if norm < 0.3:
+        return {"name": "FLOOR", "color": "neutral", "implication": "Near working floor"}
+    if gap <= -2.0:
+        return {"name": "LOW", "color": "warning", "implication": "Below her adapted baseline"}
+    if abs(gap) < 1.5:
+        return {"name": "BASELINE", "color": "success", "implication": "Near her adapted baseline"}
+    if gap < 3.0:
+        return {"name": "ELEVATED", "color": "info", "implication": "Above baseline"}
+    if gap < 5.0:
+        return {"name": "HIGH", "color": "warning", "implication": "Well above baseline"}
+    return {"name": "PEAK", "color": "warning", "implication": "Near working ceiling"}
 
 
 def label_for(
@@ -463,18 +453,16 @@ def label_for(
     hour: float | None = None,
 ) -> LabelResult:
     """
-    Compute display label for one chemical.
-
-    value_nM: tonic + phasic (or raw working units)
-    setpoint_nM: live allostatic setpoint
+    Compute display label for one chemical on the 0–10 working scale.
+    (Parameter names kept compatible with existing callers/tests.)
     """
     p = CHEMICAL_PARAMS.get(name)
     if norm_max is None:
-        norm_max = float(p["normalization_max"]) if p else 1.0
+        norm_max = float(p["normalization_max"]) if p else 10.0
     else:
         norm_max = float(norm_max)
 
-    target = _target_nM(name, setpoint_nM, hour)
+    target = _target(name, setpoint_nM, hour)
     norm = _norm10(value_nM, norm_max)
     gap = norm - _norm10(max(0.0, target), norm_max)
 
@@ -488,6 +476,8 @@ def label_for(
         return _melatonin(norm)
     if name in CLOCK_GAP:
         return _cortisol(gap, norm)
+    if name in ANTICIPATORY:
+        return _crh(gap, norm)
     return _generic(gap, norm)
 
 
@@ -498,12 +488,12 @@ def annotate_chemical(
     setpoint: float,
     hour: float | None = None,
 ) -> dict:
-    """Full state DTO fields for one chemical (SPEC-63 API shape)."""
+    """Full state DTO fields for one chemical."""
     p = CHEMICAL_PARAMS.get(name)
     if not p:
         return {
-            "value": round(tonic + phasic, 3),
-            "unit": "nM",
+            "value": round(max(0.0, tonic + phasic), 3),
+            "unit": "/10",
             "label": name,
             "normalized": 0.0,
             "normalized_10": 0.0,
@@ -514,11 +504,11 @@ def annotate_chemical(
             "implication": "",
         }
 
-    combined = tonic + phasic
+    combined = max(0.0, tonic + phasic)
     norm_max = float(p["normalization_max"])
-    target = _target_nM(name, setpoint, hour)
+    target = _target(name, setpoint, hour)
     n10 = _norm10(combined, norm_max)
-    s10 = _norm10(setpoint, norm_max)  # allostatic only (decoder meaning)
+    s10 = _norm10(setpoint, norm_max)
     t10 = _norm10(max(0.0, target), norm_max)
     gap = n10 - t10
     lab = label_for(name, combined, setpoint, norm_max, hour)
@@ -529,7 +519,6 @@ def annotate_chemical(
         "label": lab["name"],
         "label_color": lab["color"],
         "implication": lab["implication"],
-        # 0–1 fraction of max (legacy field used by theme hints)
         "normalized": round(combined / norm_max, 4) if norm_max else 0.0,
         "normalized_10": round(n10, 3),
         "setpoint": round(setpoint, 3),

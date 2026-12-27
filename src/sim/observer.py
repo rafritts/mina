@@ -64,10 +64,10 @@ class Observer:
         result: dict[str, float] = {}
         for name, lvl in state.levels.items():
             p = CHEMICAL_PARAMS.get(name)
-            if not p or p["class"] == 4:
+            if not p:
                 continue
-            nm = p["normalization_max"]
-            result[name] = round((lvl.tonic + lvl.phasic) / nm * 10.0, 3)
+            nm = float(p.get("normalization_max", 10.0))
+            result[name] = round(max(0.0, (lvl.tonic + lvl.phasic) / nm * 10.0), 3)
         return result
 
     def _detect(self, curr: dict[str, float]) -> list[dict]:
