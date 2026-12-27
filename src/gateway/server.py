@@ -506,8 +506,10 @@ async def factory_reset():
             content={"error": "Cannot factory reset while a turn is running."},
         )
     from src.brain.pipeline import erase_chat_history
+    from src.application.infra.stream_bus import stream_bus
     erased = erase_chat_history()
     norms = _sim.reset_to_baseline()
+    stream_bus.emit("scene_update", {})
     log("GATEWAY", f"Full factory reset complete: erased={erased.get('removed')}")
     return {
         "ok": True,
@@ -532,7 +534,9 @@ async def erase_conversation():
             content={"error": "Cannot erase while a turn is running."},
         )
     from src.brain.pipeline import erase_chat_history
+    from src.application.infra.stream_bus import stream_bus
     result = erase_chat_history()
+    stream_bus.emit("scene_update", {})
     log("GATEWAY", f"Conversation erased: {result.get('removed')}")
     return result
 
@@ -828,3 +832,42 @@ async def get_scene():
         "system_prompt": last.get("system_prompt") or "",
         "updated_at": sc.get("updated_at") if has else 0,
     }
+
+
+@app.delete("/api/scene/timeline")
+async def delete_scene_timeline():
+    """Clear timeline[] from the live scene while preserving setting/clothing/positions."""
+    from src.brain.scene_context import load_scene, save_scene, clear_scene, scene_has_content
+    from src.application.infra.stream_bus import stream_bus
+
+    sc = load_scene()
+    sc["timeline"] = []
+    sc["updated_at"] = time.time()
+    if scene_has_content(sc):
+        save_scene(sc)
+        stream_bus.emit("scene_update", sc)
+    else:
+        clear_scene()
+        sc = {
+            "clothing": [],
+            "positions": [],
+            "scene_time": "",
+            "timeline": [],
+            "plans": [],
+            "updated_at": 0,
+        }
+        stream_bus.emit("scene_update", {})
+    log("GATEWAY", "Scene timeline cleared.")
+    return {"ok": True, "scene": sc}
+
+
+@app.delete("/api/scene")
+async def delete_scene():
+    """Clear the entire live scene (setting, clothing, positions, timeline, plans)."""
+    from src.brain.scene_context import clear_scene
+    from src.application.infra.stream_bus import stream_bus
+
+    clear_scene()
+    stream_bus.emit("scene_update", {})
+    log("GATEWAY", "Live scene cleared.")
+    return {"ok": True}

@@ -62,6 +62,7 @@ export function ChatContextModal({ open, onClose }: Props) {
   const [data, setData] = useState<SceneResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+  const [clearing, setClearing] = useState<'timeline' | 'scene' | null>(null)
   const [copied, setCopied] = useState(false)
 
   useEffect(() => {
@@ -108,6 +109,35 @@ export function ChatContextModal({ open, onClose }: Props) {
       /* ignore */
     }
   }, [data])
+
+  const clearTimeline = useCallback(async () => {
+    setClearing('timeline')
+    setError(null)
+    try {
+      await apiFetch('/api/scene/timeline', { method: 'DELETE' })
+      await load()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setClearing(null)
+    }
+  }, [load])
+
+  const clearAllScene = useCallback(async () => {
+    if (!confirm('Clear the entire live scene (setting, clothing, positions, timeline, plans)?')) {
+      return
+    }
+    setClearing('scene')
+    setError(null)
+    try {
+      await apiFetch('/api/scene', { method: 'DELETE' })
+      await load()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setClearing(null)
+    }
+  }, [load])
 
   if (!open || !mounted) return null
 
@@ -160,6 +190,16 @@ export function ChatContextModal({ open, onClose }: Props) {
               </div>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
+              {hasScene && (
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  onClick={() => void clearAllScene()}
+                  disabled={clearing !== null || loading}
+                >
+                  {clearing === 'scene' ? 'Clearing…' : 'Clear scene'}
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
@@ -263,9 +303,21 @@ export function ChatContextModal({ open, onClose }: Props) {
           </section>
 
           <section id="mina-ctx-timeline" className="scroll-mt-3">
-            <h3 className="label m-0 mb-1">
-              Timeline
-            </h3>
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <h3 className="label m-0">
+                Timeline
+              </h3>
+              {timeline.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  onClick={() => void clearTimeline()}
+                  disabled={clearing !== null || loading}
+                >
+                  {clearing === 'timeline' ? 'Clearing…' : 'Clear timeline'}
+                </button>
+              )}
+            </div>
             <p className="text-[12px] text-[var(--text-muted)] m-0 mb-3 leading-relaxed">
               Past beats that still matter for continuity — not a minute ledger.
             </p>
