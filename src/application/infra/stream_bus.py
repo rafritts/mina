@@ -2,13 +2,14 @@
 StreamBus — unified live event stream for the UI.
 
 emit() appends a JSON line to run/stream.jsonl (cross-process IPC for SSE)
-and calls any in-process handlers. Trace IDs via contextvars so a turn's
-emits share one id across threads (asyncio.to_thread).
+and calls any in-process handlers. Rotates stream.jsonl periodically so it
+cannot grow unbounded over long-running daemons.
 """
 from __future__ import annotations
 
 import contextvars
 import json
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -18,6 +19,8 @@ from typing import Callable
 from src.config.config import RUN_DIR
 
 _STREAM_FILE = Path(RUN_DIR) / "stream.jsonl"
+_MAX_LINES = 2000
+_TRIM_CHECK_EVERY = 200
 _trace_id: contextvars.ContextVar[str] = contextvars.ContextVar("trace_id", default="")
 
 
@@ -32,6 +35,8 @@ class StreamEvent:
 class StreamBus:
     def __init__(self) -> None:
         self._handlers: list[Callable[[StreamEvent], None]] = []
+        self._io_lock = threading.Lock()
+        self._writes = 0
 
     def register(self, handler: Callable[[StreamEvent], None]) -> None:
         self._handlers.append(handler)
@@ -59,16 +64,32 @@ class StreamBus:
             "payload": event.payload,
         })
         try:
-            _STREAM_FILE.parent.mkdir(parents=True, exist_ok=True)
-            with open(_STREAM_FILE, "a") as f:
-                f.write(line + "\n")
+            with self._io_lock:
+                _STREAM_FILE.parent.mkdir(parents=True, exist_ok=True)
+                with open(_STREAM_FILE, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+                self._writes += 1
+                if self._writes >= _TRIM_CHECK_EVERY:
+                    self._writes = 0
+                    self._trim_unlocked()
         except Exception:
             pass
-        for handler in self._handlers:
+        for handler in list(self._handlers):
             try:
                 handler(event)
             except Exception:
                 pass
+
+    def _trim_unlocked(self) -> None:
+        try:
+            lines = _STREAM_FILE.read_text(encoding="utf-8").splitlines()
+            if len(lines) > _MAX_LINES:
+                _STREAM_FILE.write_text(
+                    "\n".join(lines[-_MAX_LINES:]) + "\n",
+                    encoding="utf-8",
+                )
+        except Exception:
+            pass
 
 
 stream_bus = StreamBus()

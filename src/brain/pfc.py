@@ -32,12 +32,17 @@ Your job:
   1. Decide how she should respond (approach, tone, strategy)
   2. Determine how much of her felt state to express vs. contain (backend regulation)
 
-## Backend regulation principle
+## Backend regulation & behavioral physics
 
 Chemistry has already been committed — she feels what she feels. This is about \
 *expression*, not experience. High conscientiousness → more containment, more composure. \
 High neuroticism → the felt state leaks through more, harder to hold together. \
 Neither is better — both are authentic. Do not suppress authentic affect; modulate its expression.
+
+Honor `attention_bias` and `effort_budget` from the emotional state: low effort means \
+shorter replies and fewer follow-up questions; sharp attention bias shapes what she \
+notices or pushes back on first. Show feeling through pacing, word choice, and what she \
+leaves unsaid — never by narrating her own mood like a therapist.
 
 ## Output schema (JSON, nothing else)
 
@@ -118,14 +123,16 @@ def run_pfc(
             ],
             temperature=0.4,
             response_format={"type": "json_object"},
+            call_label="pfc",
         )
         raw = resp.choices[0].message.content or ""
         result = _parse_strategy(raw)
-        log("PFC", f"approach={result.get('approach','')} skip={result.get('skip_primary_response',False)}")
+        log("PFC", f"approach={result.get('approach','')} skip={result.get('skip_primary_response',False)}"
+                   f"{' [DEGRADED]' if result.get('degraded') else ''}")
         return result
     except Exception as e:
         log("PFC/ERR", str(e))
-        return _default_strategy()
+        return _default_strategy(degraded=True)
 
 
 def build_system_prompt(
@@ -138,13 +145,16 @@ def build_system_prompt(
     identity      = _load_identity()
     customization = _load_customization()
 
-    emotional_block = "\n".join(f"{k}: {v}" for k, v in insula_output.items())
-    context_block   = "\n".join(f"{k}: {v}" for k, v in context_output.items())
-    strategy_block  = "\n".join(
-        f"{k}: {v}" for k, v in pfc_output.items()
-        if k != "internal_reaction"  # internal_reaction is for her eyes only (already in strategy)
+    emotional_block = "\n".join(
+        f"{k}: {v}" for k, v in insula_output.items() if k != "degraded"
     )
-    # internal_reaction is included — it grounds her voice
+    context_block = "\n".join(
+        f"{k}: {v}" for k, v in context_output.items() if k != "degraded"
+    )
+    strategy_block = "\n".join(
+        f"{k}: {v}" for k, v in pfc_output.items()
+        if k not in ("internal_reaction", "degraded")
+    )
     if "internal_reaction" in pfc_output:
         strategy_block = f"internal_reaction: {pfc_output['internal_reaction']}\n" + strategy_block
 
@@ -182,11 +192,11 @@ def _load_customization() -> str:
 
 
 def _format_emotional(insula: dict) -> str:
-    return "\n".join(f"{k}: {v}" for k, v in insula.items())
+    return "\n".join(f"{k}: {v}" for k, v in insula.items() if k != "degraded")
 
 
 def _format_context(context: dict) -> str:
-    return "\n".join(f"{k}: {v}" for k, v in context.items())
+    return "\n".join(f"{k}: {v}" for k, v in context.items() if k != "degraded")
 
 
 def _format_big5(big5: dict[str, float]) -> str:
@@ -200,6 +210,8 @@ def _parse_strategy(raw: str) -> dict:
     raw = re.sub(r"\s*```$", "", raw, flags=re.MULTILINE).strip()
     try:
         d = json.loads(raw)
+        if not isinstance(d, dict):
+            return _default_strategy(degraded=True)
         valid_approaches = {"banter","sincere","question","deflect","ignore","vulnerable","warm","brief"}
         approach = str(d.get("approach", "sincere")).lower()
         if approach not in valid_approaches:
@@ -215,11 +227,11 @@ def _parse_strategy(raw: str) -> dict:
             "skip_primary_response":bool(d.get("skip_primary_response", False)),
         }
     except (json.JSONDecodeError, Exception):
-        return _default_strategy()
+        return _default_strategy(degraded=True)
 
 
-def _default_strategy() -> dict:
-    return {
+def _default_strategy(*, degraded: bool = False) -> dict:
+    out = {
         "internal_reaction": "",
         "approach": "sincere",
         "tone": "warm, present",
@@ -229,3 +241,6 @@ def _default_strategy() -> dict:
         "strategy_rationale": "Default to open, warm engagement.",
         "skip_primary_response": False,
     }
+    if degraded:
+        out["degraded"] = True
+    return out

@@ -54,7 +54,9 @@ def run_hippocampus(
     stage_directions: list[str] | None = None,
 ) -> dict:
     """Run the hippocampus context pillar."""
-    emotional_block = "\n".join(f"{k}: {v}" for k, v in insula_output.items())
+    emotional_block = "\n".join(
+        f"{k}: {v}" for k, v in insula_output.items() if k != "degraded"
+    )
     parts = [
         f"## Emotional state\n{emotional_block}",
     ]
@@ -78,14 +80,16 @@ def run_hippocampus(
             ],
             temperature=0.3,
             response_format={"type": "json_object"},
+            call_label="hippocampus",
         )
         raw = resp.choices[0].message.content or ""
         result = _parse(raw)
-        log("HIPPOCAMPUS", f"urgency={result.get('urgency','')} social={result.get('social_context','')}")
+        log("HIPPOCAMPUS", f"urgency={result.get('urgency','')} social={result.get('social_context','')}"
+                           f"{' [DEGRADED]' if result.get('degraded') else ''}")
         return result
     except Exception as e:
         log("HIPPOCAMPUS/ERR", str(e))
-        return _default_output()
+        return _default_output(degraded=True)
 
 
 def _parse(raw: str) -> dict:
@@ -94,6 +98,8 @@ def _parse(raw: str) -> dict:
     raw = re.sub(r"\s*```$", "", raw, flags=re.MULTILINE).strip()
     try:
         d = json.loads(raw)
+        if not isinstance(d, dict):
+            return _default_output(degraded=True)
         urgency = str(d.get("urgency", "none")).lower()
         if urgency not in ("none", "low", "high"):
             urgency = "none"
@@ -104,13 +110,16 @@ def _parse(raw: str) -> dict:
             "notable":             d.get("notable"),
         }
     except (json.JSONDecodeError, Exception):
-        return _default_output()
+        return _default_output(degraded=True)
 
 
-def _default_output() -> dict:
-    return {
+def _default_output(*, degraded: bool = False) -> dict:
+    out = {
         "situational_summary": "You are in conversation. The current exchange feels present and engaged.",
         "social_context": "one-on-one",
         "urgency": "none",
         "notable": None,
     }
+    if degraded:
+        out["degraded"] = True
+    return out

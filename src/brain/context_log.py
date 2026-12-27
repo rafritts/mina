@@ -36,6 +36,7 @@ def build_record(
     encoder_output: dict | None = None,
     relationship_modifier: float | None = None,
     decoder_snapshot: dict | None = None,
+    body_state: dict | None = None,
     big5: dict | None = None,
     window_context: str = "",
     rag_context: str = "",
@@ -60,6 +61,7 @@ def build_record(
         "encoder": encoder_output or {},
         "relationship_modifier": relationship_modifier,
         "sim_snapshot": decoder_snapshot or {},
+        "body_state": body_state or {},
         "big5": big5 or {},
         "assembly": {
             "window_context": window_context or "",
@@ -120,6 +122,15 @@ def format_markdown(record: dict[str, Any]) -> str:
         lines.append("")
         lines.append(_kv_block(big5))
     lines.append("")
+
+    body = record.get("body_state") or {}
+    if isinstance(body, dict) and body.get("prompt_block"):
+        lines.append("## Compiled body state (interoceptive brief)")
+        lines.append("")
+        lines.append("```")
+        lines.append(str(body["prompt_block"]))
+        lines.append("```")
+        lines.append("")
 
     lines.append("## Context assembly")
     lines.append("")
@@ -219,8 +230,12 @@ def write_last_context(record: dict[str, Any]) -> None:
     json_path, md_path = _paths()
     os.makedirs(RUN_DIR, exist_ok=True)
     try:
-        json_path.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n")
-        md_path.write_text(format_markdown(record))
+        jtmp = json_path.with_name(f"{json_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        jtmp.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(jtmp, json_path)
+        mtmp = md_path.with_name(f"{md_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        mtmp.write_text(format_markdown(record), encoding="utf-8")
+        os.replace(mtmp, md_path)
     except OSError:
         pass
 

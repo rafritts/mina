@@ -133,12 +133,13 @@ def _select_knowledge_files(stimulus: str, fnames: list[str]) -> list[str]:
     return fnames
 
 
-def build_kag_context(query: str = "") -> str:
+def build_kag_context(query: str = "", *, include_identity: bool = True) -> str:
     parts = []
 
-    mina = read_identity("MINA.md")
-    if mina:
-        parts.append(f"## Character\n{mina}")
+    if include_identity:
+        mina = read_identity("MINA.md")
+        if mina:
+            parts.append(f"## Character\n{mina}")
 
     if os.path.exists(RELATIONSHIP_DIR):
         for fn in sorted(os.listdir(RELATIONSHIP_DIR)):

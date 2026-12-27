@@ -1,95 +1,49 @@
 """
-Context assembly — synthesizes raw memory retrieval into pillar-ready summaries.
+Context assembly — deterministic formatting of recent conversation window and
+retrieved memory for the Hippocampus pillar.
 
-Two LLM passes (following v1 pattern):
-  1. Window synthesis  — present-moment facts from recent conversation window
-  2. RAG synthesis     — memory context from episodic + sliding retrieval
-
-Results feed into the hippocampus pillar prompt.
+Previously this made two extra LLM summarization passes right before the
+Hippocampus pillar ran its own synthesis LLM call — adding 2 subprocess hops
+per turn and introducing telephone-game distortion. Formatting the raw excerpts
+deterministically gives Hippocampus cleaner ground truth and keeps the turn
+pipeline at 5 LLM calls total (encoder → insula → hippocampus → pfc → mouth).
 """
 from __future__ import annotations
 
-from src.application.infra.client import chat_create
-from src.config.config import CONTEXT_MODEL
-
-_WINDOW_SYSTEM = """\
-You are synthesizing the recent conversation window into concise, present-tense facts.
-
-Given the recent exchange, identify:
-- What topic or event is active right now
-- The emotional register and dynamic between speakers
-- Any unresolved threads, pending items, or open questions
-- The current "scene" — where things stand this moment
-
-Write 2-4 sentences in second person ("You are..."), present tense.
-Be factual and specific. Do not editorialize.
-"""
-
-_RAG_SYSTEM = """\
-You are synthesizing retrieved memory context into a useful background summary.
-
-The retrieved memories span different time horizons. Your job is to identify:
-- What relevant history or pattern is present here
-- What context from the past matters for understanding this moment
-- Any recurring dynamics, established facts, or meaningful prior moments
-
-Write 2-4 sentences. Second person, present tense. Do not repeat the retrieved text verbatim.
-Be selective — only surface what genuinely matters for right now.
-"""
+import time
 
 
-def assemble_window_context(decoder_window: list[dict]) -> str:
-    """Synthesize the recent conversation window into a present-moment summary."""
+def assemble_window_context(decoder_window: list[dict], *, limit: int = 16) -> str:
+    """Format the recent conversation window cleanly for Hippocampus."""
     if not decoder_window:
         return ""
+    return _format_window(decoder_window[-limit:])
 
-    formatted = _format_window(decoder_window[-20:])  # last 20 messages
 
-    try:
-        resp = chat_create(
-            model=CONTEXT_MODEL,
-            messages=[
-                {"role": "system", "content": _WINDOW_SYSTEM},
-                {"role": "user",   "content": formatted},
-            ],
-            temperature=0.2,
-        )
-        return resp.choices[0].message.content or ""
-    except Exception:
-        return formatted[:500]  # fallback: raw excerpt
+def format_recent_excerpt(decoder_window: list[dict], *, limit: int = 4) -> str:
+    """Short recent exchange (last few turns) for context-aware Insula."""
+    if not decoder_window:
+        return ""
+    return _format_window(decoder_window[-limit:], max_chars=260)
 
 
 def assemble_rag_context(sliding_result: str, experiences_result: str) -> str:
-    """Synthesize sliding + episodic RAG results into a memory context summary."""
-    parts = []
-    if sliding_result:
-        parts.append(f"[Recent context]\n{sliding_result}")
-    if experiences_result:
-        parts.append(f"[Memory]\n{experiences_result}")
-    if not parts:
-        return ""
-
-    combined = "\n\n".join(parts)
-    try:
-        resp = chat_create(
-            model=CONTEXT_MODEL,
-            messages=[
-                {"role": "system", "content": _RAG_SYSTEM},
-                {"role": "user",   "content": combined},
-            ],
-            temperature=0.2,
-        )
-        return resp.choices[0].message.content or ""
-    except Exception:
-        return combined[:600]
+    """Combine sliding and episodic RAG hits cleanly for Hippocampus."""
+    parts: list[str] = []
+    if sliding_result and sliding_result.strip():
+        parts.append(f"[Recent recall]\n{sliding_result.strip()[:2000]}")
+    if experiences_result and experiences_result.strip():
+        parts.append(f"[Episodic memory]\n{experiences_result.strip()[:2000]}")
+    return "\n\n".join(parts)
 
 
-def _format_window(messages: list[dict]) -> str:
+def _format_window(messages: list[dict], *, max_chars: int = 400) -> str:
     from src.brain.stage_direction import visible_speech
 
-    lines = []
+    now = time.time()
+    lines: list[str] = []
     for msg in messages:
-        role    = msg.get("role", "")
+        role = msg.get("role", "")
         content = msg.get("content", "")
         if isinstance(content, list):
             content = " ".join(c.get("text", "") for c in content if isinstance(c, dict))
@@ -100,5 +54,19 @@ def _format_window(messages: list[dict]) -> str:
             content = spoken
         if role in ("user", "assistant") and content:
             label = "USER" if role == "user" else "MINA"
-            lines.append(f"{label}: {str(content)[:400]}")
+            text = str(content).strip()[:max_chars]
+            ts = msg.get("ts")
+            if isinstance(ts, (int, float)) and ts > 0:
+                delta = max(0.0, now - float(ts))
+                if delta < 90:
+                    age = "now"
+                elif delta < 3600:
+                    age = f"{int(delta / 60)}m ago"
+                elif delta < 86400:
+                    age = f"{int(delta / 3600)}h ago"
+                else:
+                    age = f"{int(delta / 86400)}d ago"
+                lines.append(f"[{age}] {label}: {text}")
+            else:
+                lines.append(f"{label}: {text}")
     return "\n".join(lines)

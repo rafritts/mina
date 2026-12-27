@@ -90,16 +90,18 @@ def encode(message: str, history: list[dict]) -> dict:
             ],
             temperature=0.0,
             response_format={"type": "json_object"},
+            call_label="encoder",
         )
         raw = resp.choices[0].message.content or ""
         result = _parse(raw)
         log("ENCODER", f"salience={result.get('salience',0)} "
                        f"reward={result.get('reward',0)} threat={result.get('threat',0)} "
-                       f"bonding={result.get('bonding',0)} romance={result.get('romance',0)}")
+                       f"bonding={result.get('bonding',0)} romance={result.get('romance',0)}"
+                       f"{' [DEGRADED]' if result.get('degraded') else ''}")
         return result
     except Exception as e:
         log("ENCODER/ERR", str(e))
-        return _zero_output()
+        return _zero_output(degraded=True)
 
 
 def _format_history(history: list[dict]) -> str:
@@ -130,8 +132,10 @@ def _parse(raw: str) -> dict:
     raw = re.sub(r"\s*```$", "", raw, flags=re.MULTILINE).strip()
     try:
         d = json.loads(raw)
+        if not isinstance(d, dict):
+            return _zero_output(degraded=True)
     except json.JSONDecodeError:
-        return _zero_output()
+        return _zero_output(degraded=True)
 
     axes = ["salience","threat","social_threat","reward","bonding",
             "arousal","aversion","novelty","loss","romance","shame","expected_magnitude"]
@@ -144,9 +148,12 @@ def _parse(raw: str) -> dict:
     return result
 
 
-def _zero_output() -> dict:
-    return {ax: 0 for ax in ["salience","threat","social_threat","reward","bonding",
+def _zero_output(*, degraded: bool = False) -> dict:
+    out = {ax: 0 for ax in ["salience","threat","social_threat","reward","bonding",
                               "arousal","aversion","novelty","loss","romance","shame",
                               "expected_magnitude"]} | {
         "directed_at_mina": True, "register_shift": False, "channel": "dialogue",
     }
+    if degraded:
+        out["degraded"] = True
+    return out

@@ -694,12 +694,15 @@ def chat_create(**kwargs) -> _CompatResponse:
     Extra kwargs:
       mouth=True — force Mina mouth schema (voice + scene + optional tool_calls)
                    even when tools are empty.
+      call_label — optional telemetry label for token_stats (e.g. 'encoder',
+                   'insula', 'hippocampus', 'pfc', 'mouth').
     """
     model: str = kwargs.pop("model", MODEL)
     raw_messages: list[dict] = kwargs.pop("messages", []) or []
     tools_arg = kwargs.pop("tools", None)
     raw_tools: list[dict] = tools_arg if isinstance(tools_arg, list) else []
     mouth: bool = bool(kwargs.pop("mouth", False))
+    call_label: str = str(kwargs.pop("call_label", "") or "").strip()
     kwargs.pop("tool_choice", None)
     kwargs.pop("temperature", None)  # CLI has no temperature
     kwargs.pop("max_tokens", None)   # CLI has no max_tokens
@@ -710,6 +713,7 @@ def chat_create(**kwargs) -> _CompatResponse:
     kwargs.clear()
 
     use_mouth = mouth or bool(raw_tools)
+    stats_label = call_label or ("mouth" if use_mouth else "llm")
     prompt = _build_prompt(
         raw_messages,
         raw_tools if raw_tools else None,
@@ -738,9 +742,11 @@ def chat_create(**kwargs) -> _CompatResponse:
 
     if use_mouth:
         content, tool_calls, mouth_obj = _parse_tool_envelope(payload)
-        return _CompatResponse(
+        resp = _CompatResponse(
             content or "", tool_calls, usage, raw=payload, mouth=mouth_obj
         )
+        _record_tokens(stats_label, resp)
+        return resp
 
     # Prefer structuredOutput dump for json_object calls when text is empty
     text = _extract_text(payload)
@@ -748,4 +754,14 @@ def chat_create(**kwargs) -> _CompatResponse:
         text = json.dumps(payload["structuredOutput"], ensure_ascii=False)
     if not text:
         raise GrokCLIError("grok returned empty text", "empty")
-    return _CompatResponse(text, None, usage, raw=payload)
+    resp = _CompatResponse(text, None, usage, raw=payload)
+    _record_tokens(stats_label, resp)
+    return resp
+
+
+def _record_tokens(label: str, resp: _CompatResponse) -> None:
+    try:
+        from src.application.infra import token_stats
+        token_stats.record_response(label, resp)
+    except Exception:
+        pass
