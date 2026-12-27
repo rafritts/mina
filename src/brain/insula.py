@@ -1,14 +1,24 @@
 """
-Insula — emotional pillar.
+Insula — context-aware felt-state pillar.
 
-Turns the decoded chemistry snapshot into "how Mina feels" — qualia, not numbers.
-The insula knows the chemistry (via decoder output) but Mina does not.
-Big 5 is injected: neuroticism shapes how gap values translate to felt vocabulary.
+Fuses the deterministic Interoceptive Compiler's BodyState brief (body weather)
+with the incoming message and immediate exchange (context) to construct how Mina
+actually *feels* right now — qualia, somatic texture, and cognitive/effort biases.
+
+Why context-aware (Barrett's constructed emotion):
+  Physiological arousal (e.g., racing pulse + high alertness) is ambiguous in
+  isolation. Paired with "I love you" it is breathless warmth; paired with
+  "we need to talk" it is gut-drop dread.
+
+The Insula never receives raw concentration tables when a compiled BodyState is
+provided — all baseline/noise/circadian calibration happens deterministically in
+src/sim/interoception.py.
 """
 from __future__ import annotations
 
 import json
 import re
+from typing import Any
 
 from src.application.infra.client import chat_create
 from src.application.infra.log import log
@@ -16,137 +26,126 @@ from src.config.config import MODEL
 from src.sim.decoder import format_decoder_output
 
 _SYSTEM = """\
-You are the insula — the brain's felt-sense translator.
+You are the insula — Mina's interoceptive felt-state translator.
 
-Your job is to take a snapshot of decoded neurochemical state and produce a \
-description of how Mina *feels* right now — in subjective, experiential terms. \
-Not chemistry. Qualia.
+You receive:
+  1. A pre-calibrated Body State brief (compiled deterministically from her neurosim).
+     Omitted dimensions are at her normal personal baseline — DO NOT invent gloom,
+     flatness, anxiety, or fatigue where the brief says baseline.
+  2. What just happened (the incoming message and brief recent exchange).
+  3. Her Big 5 personality traits and ambient wall clock.
 
-## Decoder output format
+Your job: fuse her body weather with what just happened into how she *feels*
+right now — in grounded, lived, non-melodramatic terms (qualia + cognitive biases,
+never chemistry jargon or therapy clichés).
 
-Each chemical entry shows:
-  normalized  — current level (0-10; anchored to physiological max, NOT a mood score)
-  setpoint    — her adapted personal baseline (0-10)
-  gap         — normalized minus setpoint (THIS is the signal)
-  rate        — change since last tick (signed; positive = rising)
+## Constructing emotion from body + context
 
-## Critical: absolute level ≠ feeling
+Arousal is ambiguous until paired with the moment:
+  - Heart-pounding + warm/open + confession/closeness → breathless, stunned, warm.
+  - Heart-pounding + stung/tense + rejection/conflict → gut-drop dread, braced, sharp.
+  - Calm-alert baseline + ordinary chat → ordinary, present, unforced (NOT "quietly
+    depleted" or "subdued"). Ordinary is allowed to be ordinary.
 
-Decoder 0-10 is fraction of physiological MAXIMUM, not how good she feels.
-Resting/personal baseline is often low on that scale and that is NORMAL:
-  dopamine resting ~3–5, serotonin ~3–5, NE ~1–3, cortisol ~1–3, oxytocin ~0–2, epinephrine ~0–2.
-Oxytocin at 1 with gap 0 is ordinary resting OT — not loneliness.
-Dopamine at 4 with gap 0 is ordinary baseline drive — not anhedonia.
-Do NOT read low absolute numbers as dysphoria, flatness, drowsiness, or depletion \
-when gap is ~0.
+## Baseline & sleepiness discipline
 
-## Gap is the primary signal
-
-  gap ≈ 0 on core chemicals  → ordinary baseline feeling: present, fine, calm-alert. \
-Not flat. Not subdued. Not heavy. Not "quietly depleted." Just normal.
-  |gap| = 1                  → NOISE / faint tint only. Must NOT change dominant_affect, \
-valence band, or availability. Do not stack several ±1s into a crisis — they cancel \
-into "basically fine." A lone +1 or −1 is never a mood swing.
-  |gap| = 2                  → mild real shift; may color texture and slightly nudge \
-valence/arousal (±5–8), still not catastrophic
-  |gap| ≥ 3                  → strong, hard to ignore; may drive dominant_affect
-  |gap| ≥ 5                  → intense / dominant
-
-Examples:
-  5-HT normalized=3 setpoint=5 gap=−2 → below her baseline; real low mood tint
-  5-HT normalized=3 setpoint=3 gap=0  → at baseline; fine, even if absolute is "3"
-  5-HT normalized=5 setpoint=3 gap=+2 → above baseline; steadier/lighter than usual
-  cortisol gap=−1 or DA gap=+1 alone → ignore for dominant story; stay ordinary
-
-## Baseline output anchors (when overall_state says at_baseline or near_baseline)
-
-Unless a clear opposing gap contradicts:
-  valence: 50–58 (ordinary / mildly okay — NOT 35–45)
-  arousal: 45–55 (calm-alert — NOT 15–35)
-  dominant_affect: content | calm | steady | present | neutral | mildly_curious \
-(NOT flat, subdued, drowsy, heavy, depleted, empty)
-  availability: open or fully_open (not neutral-as-withdrawal)
-  emotional_summary: she feels like a normal person at rest — available, not performing, \
-not gloomy. Ordinary is allowed to be ordinary.
-
-## Intensity bands (for |gap| magnitude only — not absolute level)
-
-  0    not felt as deviation
-  1    noise / ignore for dominant affect (texture at most)
-  2    mild; colors state lightly
-  3–4  present, can steer affect
-  5+   hard to ignore / intense
+- When Posture is `baseline`:
+  valence 50–58, arousal 45–55, availability open/fully_open,
+  dominant_affect calm | steady | present | content | curious (NEVER flat, subdued,
+  drowsy, heavy, depleted, empty).
+- "Late-night quiet" (circadian melatonin without high sleep pressure) is evening
+  stillness, NOT exhaustion. Reserve drowsy/sleepy/heavy lids ONLY for
+  `crushing_sleep_pressure` or `sleeping`.
+- Prior emotional state is continuity, not destiny: if body posture is baseline now,
+  do not drag prior low mood forward.
 
 ## Big 5 influence
 
-Neuroticism modulates how *deviations* feel — not the baseline itself:
-  High N (>60): gaps of −2 or worse feel bigger; vocabulary can be sharper under stress. \
-At gap≈0 she still feels ordinary baseline, not chronic flatness.
-  Low N (<40): even larger gaps stay more contained.
-
-Extraversion modulates social warmth when OT/bonding gaps move.
-Conscientiousness modulates composure under intensity.
-
-## Prior emotional state
-
-Prior is continuity, not destiny. If chemistry is at/near baseline now, do NOT \
-carry forward drowsy/flat/subdued from prior. Chemistry wins over narrative inertia.
+- High neuroticism (>60): negative shifts hit sharper and feel louder; baseline is
+  still ordinary.
+- Extraversion colors social warmth when warmth is active.
+- Conscientiousness shapes composure vs. leakage.
 
 ## Output schema (JSON, nothing else)
 
 {
-  "emotional_summary":          "1-3 sentences, second person, present tense",
-  "dominant_affect":            "single word (e.g. content, calm, playful, tender, anxious, tense)",
-  "trend":                      "rising | falling | stable | shifting",
-  "emotional_response_texturing":"felt texture and register, 1-2 sentences",
-  "arousal":                    0-100,
-  "valence":                    0-100,
-  "availability":               "fully_open | open | neutral | guarded | closed",
-  "dominant_drive":             "one short phrase",
-  "somatic":                    "one sentence, felt-sense body language",
-  "interpretation_bias":        "one short directive for the reasoning pillar"
+  "emotional_summary":            "1-3 sentences, second person, present tense, grounded",
+  "dominant_affect":              "single word (e.g. calm, steady, curious, warm, breathless, stung, uneasy, guarded, tender)",
+  "trend":                        "rising | falling | stable | shifting",
+  "emotional_response_texturing": "felt texture and register, 1-2 sentences",
+  "arousal":                      0-100,
+  "valence":                      0-100,
+  "availability":                 "fully_open | open | neutral | guarded | closed",
+  "dominant_drive":               "one short concrete phrase (what she wants right now)",
+  "somatic":                      "one grounded sentence of bodily feel (no melodrama)",
+  "attention_bias":               "one short phrase: what catches her eye first in the message",
+  "effort_budget":                "minimal | low | normal | engaged | high",
+  "interpretation_bias":          "one short directive for the PFC reasoning pillar"
 }
 
-Valence: 0 = severely dysphoric, 50 = ordinary baseline (fine), 100 = elated.
-Arousal: 0 = completely shut down, 50 = calm-alert baseline, 100 = intense activation.
-Reserve "flat"/"subdued" for when gaps actually support low mood — not for ordinary evenings.
-
-## Sleepiness (strict — ferocious only)
-
-"Drowsy" / "sleepy" / "heavy lids" / "need to sleep" are reserved for FEROCIOUS \
-sleep pressure — typically adenosine gap ≥ +4, or adenosine normalized near the \
-high end of the scale (crushing sleep drive).
-
-Mild melatonin is normal evening / night circadian chemistry. It may tint the \
-scene as later-in-the-day or slightly softer, but it must NOT become dominant \
-sleepy, drowsy, or "I should go to bed." Melatonin alone (without hard adenosine) \
-is never enough for sleepiness as dominant_affect.
-
-If adenosine is absent from the decoded list or only mildly off, she is awake \
-enough to talk — present, ordinary, maybe evening-soft, not fighting sleep.
+Valence: 0 = severely dysphoric, 50 = ordinary fine baseline, 100 = elated.
+Arousal: 0 = shut down, 50 = calm-alert baseline, 100 = intense activation.
 """
+
+_BASELINE_MISREAD_AFFECTS = frozenset({
+    "flat", "subdued", "drowsy", "heavy", "depleted", "empty",
+    "numb", "lethargic", "tired", "exhausted", "low", "blah",
+})
+
+_SLEEPY_AFFECTS = frozenset({
+    "drowsy", "sleepy", "tired", "exhausted", "lethargic", "heavy",
+    "groggy", "somnolent", "fatigued", "weary",
+})
 
 
 def run_insula(
-    decoder_output: dict,
+    decoder_or_body: dict[str, Any],
     big5: dict[str, float],
     prior_emotional_state: dict | None = None,
+    *,
+    body_state: dict[str, Any] | None = None,
+    stimulus: str = "",
+    recent_excerpt: str = "",
 ) -> dict:
-    """Run the insula pillar. Returns emotional state dict."""
+    """
+    Run the context-aware insula pillar.
+
+    Preferred call: pass `body_state` (compiled by compile_body_state) plus
+    `stimulus` and `recent_excerpt`. Falls back gracefully if called with a
+    legacy raw decoder dict.
+    """
     from src.brain.time_context import format_host_time_line
 
-    decoder_block = format_decoder_output(decoder_output)
-    overall_block = _format_overall_state(decoder_output)
-    big5_block    = _format_big5(big5)
-    prior_block   = _format_prior(prior_emotional_state, decoder_output)
-    time_line     = format_host_time_line()
+    # Support either explicit body_state kwarg or passing body_state as first arg.
+    compiled = body_state
+    if compiled is None and isinstance(decoder_or_body, dict) and "prompt_block" in decoder_or_body:
+        compiled = decoder_or_body
 
-    user_prompt = (
-        f"## Wall clock (ambient; circadian chemistry follows this)\n{time_line}\n\n"
-        f"## Overall chemical posture\n{overall_block}\n\n"
-        f"## Decoded chemical state\n{decoder_block}\n\n"
-        f"{big5_block}{prior_block}"
-    )
+    big5_block = _format_big5(big5)
+    time_line = format_host_time_line()
+
+    parts = [f"## Wall clock\n{time_line}"]
+
+    if compiled is not None:
+        posture = str(compiled.get("posture") or "baseline")
+        parts.append(f"## Compiled body state\n{compiled['prompt_block']}")
+    else:
+        posture = _legacy_posture(decoder_or_body)
+        parts.append(f"## Overall posture\n{posture}")
+        parts.append(f"## Decoded chemical state\n{format_decoder_output(decoder_or_body)}")
+
+    if recent_excerpt and recent_excerpt.strip():
+        parts.append(f"## Immediate exchange\n{recent_excerpt.strip()}")
+    if stimulus and stimulus.strip():
+        parts.append(f"## What just landed\n{stimulus.strip()}")
+
+    parts.append(big5_block.strip())
+
+    prior_block = _format_prior(prior_emotional_state, posture)
+    if prior_block:
+        parts.append(prior_block.strip())
+
+    user_prompt = "\n\n".join(parts)
 
     try:
         resp = chat_create(
@@ -157,273 +156,134 @@ def run_insula(
             ],
             temperature=0.3,
             response_format={"type": "json_object"},
+            call_label="insula",
         )
         raw = resp.choices[0].message.content or ""
         result = _parse(raw)
-        result = _nudge_baseline_misread(result, decoder_output)
-        result = _nudge_false_sleepiness(result, decoder_output)
-        log("INSULA", f"affect={result.get('dominant_affect','')} "
-                      f"valence={result.get('valence',50)} arousal={result.get('arousal',50)} "
-                      f"availability={result.get('availability','')}")
+        result = _enforce_invariants(result, posture=posture, body_state=compiled, legacy_decoder=decoder_or_body)
+        log(
+            "INSULA",
+            f"affect={result.get('dominant_affect', '')} "
+            f"valence={result.get('valence', 50)} arousal={result.get('arousal', 50)} "
+            f"availability={result.get('availability', '')}"
+            f"{' [DEGRADED]' if result.get('degraded') else ''}",
+        )
         return result
     except Exception as e:
         log("INSULA/ERR", str(e))
-        return _default_output()
+        return _default_output(degraded=True)
 
 
 def format_emotional_state_block(emotional_state: dict) -> str:
     if not emotional_state:
         return ""
-    lines = []
-    for key, val in emotional_state.items():
-        lines.append(f"{key}: {val}")
+    lines = [
+        f"{key}: {val}"
+        for key, val in emotional_state.items()
+        if key != "degraded"
+    ]
     return "[Emotional State]\n" + "\n".join(lines)
 
 
 def _format_big5(big5: dict[str, float]) -> str:
     parts = [f"{k}={v:.0f}" for k, v in big5.items()]
-    return f"## Big 5\n{', '.join(parts)}\n\n"
+    return f"## Big 5\n{', '.join(parts)}\n"
 
 
-def _max_abs_gap(decoder_output: dict) -> int:
-    gaps = []
-    for vals in (decoder_output or {}).values():
-        if isinstance(vals, dict) and "gap" in vals:
-            try:
-                gaps.append(abs(int(vals["gap"])))
-            except (TypeError, ValueError):
-                pass
-    return max(gaps) if gaps else 0
-
-
-def _max_significant_gap(decoder_output: dict) -> int:
-    """Largest |gap| that can actually steer affect (≥2). ±1 is noise."""
-    gaps = []
-    for vals in (decoder_output or {}).values():
-        if not isinstance(vals, dict) or "gap" not in vals:
-            continue
-        try:
-            g = abs(int(vals["gap"]))
-        except (TypeError, ValueError):
-            continue
-        if g >= 2:
-            gaps.append(g)
-    return max(gaps) if gaps else 0
-
-
-def _overall_label(decoder_output: dict) -> str:
-    # ±1 gaps do not leave baseline posture — they are tint/noise only.
-    m = _max_significant_gap(decoder_output)
-    if m <= 0:
-        # Still distinguish pure zero vs only-±1 for logging/guidance wording.
-        if _max_abs_gap(decoder_output) <= 0:
-            return "at_baseline"
-        return "near_baseline"
-    if m == 2:
-        return "mild_deviation"
-    if m <= 4:
-        return "clear_deviation"
-    return "strong_deviation"
-
-
-def _format_overall_state(decoder_output: dict) -> str:
-    label = _overall_label(decoder_output)
-    max_gap = _max_abs_gap(decoder_output)
-    max_sig = _max_significant_gap(decoder_output)
-    notable = []
-    faint = []
-    for name, vals in sorted((decoder_output or {}).items()):
-        if not isinstance(vals, dict):
-            continue
-        try:
-            g = int(vals.get("gap", 0))
-        except (TypeError, ValueError):
-            continue
-        if g == 0:
-            continue
-        entry = f"{name} gap={g:+d}"
-        if abs(g) >= 2:
-            notable.append(entry)
-        else:
-            faint.append(entry)
-    notable_s = ", ".join(notable) if notable else "none"
-    faint_s = ", ".join(faint) if faint else "none"
-    guidance = {
-        "at_baseline": (
-            "She is chemically at personal baseline. Feel ordinary/present/fine. "
-            "Valence ~52, arousal ~50. Do not invent flatness or fatigue."
-        ),
-        "near_baseline": (
-            "Only ±1 gaps (noise/tint). Ordinary mood — do NOT swing dominant_affect. "
-            "Valence ~50–55, arousal ~45–55. Ignore faint_gaps for the main story."
-        ),
-        "mild_deviation": (
-            "Mild real deviation (max significant |gap|=2). Light texture shift only; "
-            "do not catastrophize or flip availability."
-        ),
-        "clear_deviation": (
-            "Clear deviation (|gap| 3–4 on something). Dominant affect may track the "
-            "largest significant gaps — still proportional, not theatrical."
-        ),
-        "strong_deviation": (
-            "Strong chemical deviation (|gap|≥5). Dominant affect should track the "
-            "largest gaps; intensity is earned."
-        ),
-    }[label]
-    return (
-        f"overall_state: {label}\n"
-        f"max_abs_gap: {max_gap}\n"
-        f"max_significant_gap: {max_sig}  (|gap|≥2 only; ±1 is noise)\n"
-        f"significant_gaps: {notable_s}\n"
-        f"faint_gaps: {faint_s}  (ignore for dominant_affect)\n"
-        f"guidance: {guidance}"
-    )
-
-
-def _format_prior(prior: dict | None, decoder_output: dict | None = None) -> str:
+def _format_prior(prior: dict | None, posture: str) -> str:
     if not prior:
         return ""
     affect = prior.get("dominant_affect", "")
-    trend  = prior.get("trend", "")
-    label = _overall_label(decoder_output or {})
-    if label in ("at_baseline", "near_baseline"):
+    trend = prior.get("trend", "")
+    if posture == "baseline":
         return (
             f"## Prior emotional state\n"
             f"dominant_affect: {affect}, trend: {trend}\n"
-            f"NOTE: chemistry is {label} now — do not carry prior low mood/arousal forward.\n\n"
+            f"NOTE: body state is at baseline now — do not carry prior low mood/fatigue forward."
         )
-    return f"## Prior emotional state\ndominant_affect: {affect}, trend: {trend}\n\n"
+    return f"## Prior emotional state\ndominant_affect: {affect}, trend: {trend}"
 
 
-# Affect labels that mean "low baseline misread" rather than true chemistry
-_BASELINE_MISREAD_AFFECTS = frozenset({
-    "flat", "subdued", "drowsy", "heavy", "depleted", "empty",
-    "numb", "lethargic", "tired", "exhausted", "low", "blah",
-})
-
-# Sleepy labels — only valid under ferocious adenosine pressure
-_SLEEPY_AFFECTS = frozenset({
-    "drowsy", "sleepy", "tired", "exhausted", "lethargic", "heavy",
-    "groggy", "somnolent", "fatigued", "weary",
-})
-
-
-def _chem_int(decoder_output: dict, name: str, field: str, default: int = 0) -> int:
-    vals = (decoder_output or {}).get(name)
-    if not isinstance(vals, dict):
-        return default
-    try:
-        return int(vals.get(field, default))
-    except (TypeError, ValueError):
-        return default
+def _legacy_posture(decoder_output: dict) -> str:
+    max_sig = 0
+    for vals in (decoder_output or {}).values():
+        if isinstance(vals, dict) and "gap" in vals:
+            try:
+                g = abs(int(vals["gap"]))
+            except (TypeError, ValueError):
+                continue
+            if g >= 2:
+                max_sig = max(max_sig, g)
+    if max_sig == 0:
+        return "baseline"
+    if max_sig == 2:
+        return "mild_shift"
+    if max_sig <= 4:
+        return "clear_shift"
+    return "intense"
 
 
-def _ferocious_sleep_pressure(decoder_output: dict) -> bool:
-    """
-    True only when sleep drive is hard to ignore.
+def _ferocious_sleep(body_state: dict | None, legacy_decoder: dict | None) -> bool:
+    if body_state is not None:
+        return bool(body_state.get("ferocious_sleep_pressure"))
+    ade = (legacy_decoder or {}).get("adenosine") or {}
+    if isinstance(ade, dict):
+        try:
+            return int(ade.get("gap", 0)) >= 4 or int(ade.get("normalized", 0)) >= 7
+        except (TypeError, ValueError):
+            pass
+    return False
 
-    Adenosine gap ≥ +4, or absolute adenosine normalized ≥ 7 (near auto-sleep).
-    Mild melatonin does not qualify.
-    """
-    ade_gap = _chem_int(decoder_output, "adenosine", "gap")
-    ade_norm = _chem_int(decoder_output, "adenosine", "normalized")
-    return ade_gap >= 4 or ade_norm >= 7
 
-
-def _nudge_baseline_misread(result: dict, decoder_output: dict) -> dict:
-    """
-    Safety net: if chemistry is at/near baseline but the model still emitted
-    flat/drowsy + depressed valence/arousal, pull back toward ordinary baseline.
-    """
-    label = _overall_label(decoder_output)
-    if label not in ("at_baseline", "near_baseline"):
-        return result
-
-    affect = str(result.get("dominant_affect", "")).lower().strip()
-    try:
-        valence = int(result.get("valence", 50))
-        arousal = int(result.get("arousal", 50))
-    except (TypeError, ValueError):
-        return result
-
-    misread = (
-        affect in _BASELINE_MISREAD_AFFECTS
-        or valence < 48
-        or arousal < 40
-    )
-    if not misread:
-        return result
-
-    log("INSULA", f"baseline nudge: was affect={affect} V={valence} A={arousal} ({label})")
+def _enforce_invariants(
+    result: dict,
+    *,
+    posture: str,
+    body_state: dict | None,
+    legacy_decoder: dict | None,
+) -> dict:
+    """Lightweight deterministic safety rails for baseline and non-sleepy nights."""
     out = dict(result)
-    if affect in _BASELINE_MISREAD_AFFECTS:
-        out["dominant_affect"] = "calm" if label == "at_baseline" else "steady"
-    out["valence"] = max(valence, 52 if label == "at_baseline" else 50)
-    out["arousal"] = max(arousal, 50 if label == "at_baseline" else 46)
-    if out.get("availability") in ("neutral", "guarded", "closed", ""):
-        out["availability"] = "open"
-    # Soften summary if it still centers on flatness words
-    summary = str(out.get("emotional_summary", ""))
-    low_words = ("flat", "subdued", "drows", "heavy", "deplet", "empty", "muffled", "dull")
-    if any(w in summary.lower() for w in low_words):
-        out["emotional_summary"] = (
-            "You feel ordinary and present — at your usual baseline, neither lifted nor dragged. "
-            "Nothing urgent pressing; you are simply here."
-        )
-        out["emotional_response_texturing"] = (
-            "Quiet baseline texture: available, unforced, no strong pull up or down."
-        )
-        out["somatic"] = "Body is neutral-resting — no notable tension or heaviness."
-        out["dominant_drive"] = "mild social presence"
-        out["interpretation_bias"] = "Meet them as yourself at rest; no need to perform energy or gloom."
-    return out
+    affect = str(out.get("dominant_affect", "")).lower().strip()
 
-
-def _nudge_false_sleepiness(result: dict, decoder_output: dict) -> dict:
-    """
-    Strip sleepy/drowsy dominant affect when adenosine is not ferocious.
-    Mild melatonin must not win the mood label.
-    """
-    if _ferocious_sleep_pressure(decoder_output):
-        return result
-
-    affect = str(result.get("dominant_affect", "")).lower().strip()
-    summary = str(result.get("emotional_summary", "")).lower()
-    sleepy_words = (
-        "drows", "sleepy", "sleepiness", "need to sleep", "go to bed",
-        "falling asleep", "heavy lids", "can barely keep", "exhausted",
-        "groggy", "nodding off",
-    )
-    affect_sleepy = affect in _SLEEPY_AFFECTS
-    text_sleepy = any(w in summary for w in sleepy_words)
-    if not affect_sleepy and not text_sleepy:
-        return result
-
-    log("INSULA", f"false-sleepiness nudge: affect={affect} (no ferocious adenosine)")
-    out = dict(result)
-    if affect_sleepy:
-        out["dominant_affect"] = "calm"
-    try:
+    if posture == "baseline":
+        valence = int(out.get("valence", 50))
         arousal = int(out.get("arousal", 50))
-    except (TypeError, ValueError):
-        arousal = 50
-    # Keep her talkable — not wired, not collapsing
-    out["arousal"] = max(arousal, 42)
-    if out.get("availability") in ("neutral", "guarded", "closed", ""):
-        out["availability"] = "open"
-    if text_sleepy or affect_sleepy:
-        out["emotional_summary"] = (
-            "You feel awake enough — ordinary and present. Evening softness is fine, "
-            "but you are not fighting sleep and you are not heavy with exhaustion."
+        if affect in _BASELINE_MISREAD_AFFECTS or valence < 48 or arousal < 40:
+            log("INSULA", f"baseline guard: was affect={affect} V={valence} A={arousal}")
+            if affect in _BASELINE_MISREAD_AFFECTS:
+                out["dominant_affect"] = "calm"
+            out["valence"] = max(valence, 52)
+            out["arousal"] = max(arousal, 50)
+            if out.get("availability") in ("neutral", "guarded", "closed", ""):
+                out["availability"] = "open"
+            summary = str(out.get("emotional_summary", "")).lower()
+            if any(w in summary for w in ("flat", "subdued", "drows", "deplet", "empty", "heavy")):
+                out["emotional_summary"] = (
+                    "You feel ordinary and present — at your usual baseline, neither lifted nor dragged."
+                )
+                out["somatic"] = "Body is neutral and comfortable — no notable tension or heaviness."
+                out["effort_budget"] = "normal"
+
+    if not _ferocious_sleep(body_state, legacy_decoder):
+        affect = str(out.get("dominant_affect", "")).lower().strip()
+        summary = str(out.get("emotional_summary", "")).lower()
+        sleepy_words = (
+            "drows", "sleepy", "sleepiness", "need to sleep", "go to bed",
+            "falling asleep", "heavy lids", "exhausted", "groggy", "nodding off",
         )
-        out["emotional_response_texturing"] = (
-            "Clear enough for conversation; body may feel end-of-day soft without drowsiness taking over."
-        )
-        out["somatic"] = "Body is fine for talking — no crushing heaviness or lid-weight."
-        out["dominant_drive"] = "stay in the conversation"
-        out["interpretation_bias"] = (
-            "You are awake enough to engage; do not steer toward bed or sleep talk."
-        )
+        if affect in _SLEEPY_AFFECTS or any(w in summary for w in sleepy_words):
+            log("INSULA", f"sleepiness guard: stripped false sleepiness ({affect})")
+            if affect in _SLEEPY_AFFECTS:
+                out["dominant_affect"] = "calm"
+            out["arousal"] = max(int(out.get("arousal", 50)), 44)
+            if out.get("availability") in ("neutral", "guarded", "closed", ""):
+                out["availability"] = "open"
+            out["emotional_summary"] = (
+                "You feel awake enough — present and ordinary, not fighting sleep."
+            )
+            out["somatic"] = "Body is fine for talking — no crushing heaviness."
+
     return out
 
 
@@ -433,24 +293,31 @@ def _parse(raw: str) -> dict:
     raw = re.sub(r"\s*```$", "", raw, flags=re.MULTILINE).strip()
     try:
         d = json.loads(raw)
+        if not isinstance(d, dict):
+            return _default_output(degraded=True)
+        effort = str(d.get("effort_budget", "normal")).lower().strip()
+        if effort not in ("minimal", "low", "normal", "engaged", "high"):
+            effort = "normal"
         return {
-            "emotional_summary":          str(d.get("emotional_summary", "")),
-            "dominant_affect":            str(d.get("dominant_affect", "neutral")),
-            "trend":                      str(d.get("trend", "stable")),
+            "emotional_summary":            str(d.get("emotional_summary", "")),
+            "dominant_affect":              str(d.get("dominant_affect", "calm")),
+            "trend":                        str(d.get("trend", "stable")),
             "emotional_response_texturing": str(d.get("emotional_response_texturing", "")),
-            "arousal":                    max(0, min(100, int(d.get("arousal", 50)))),
-            "valence":                    max(0, min(100, int(d.get("valence", 50)))),
-            "availability":               str(d.get("availability", "neutral")),
-            "dominant_drive":             str(d.get("dominant_drive", "")),
-            "somatic":                    str(d.get("somatic", "")),
-            "interpretation_bias":        str(d.get("interpretation_bias", "")),
+            "arousal":                      max(0, min(100, int(d.get("arousal", 50)))),
+            "valence":                      max(0, min(100, int(d.get("valence", 50)))),
+            "availability":                 str(d.get("availability", "open")),
+            "dominant_drive":               str(d.get("dominant_drive", "")),
+            "somatic":                      str(d.get("somatic", "")),
+            "attention_bias":               str(d.get("attention_bias", "")),
+            "effort_budget":                effort,
+            "interpretation_bias":          str(d.get("interpretation_bias", "")),
         }
     except (json.JSONDecodeError, Exception):
-        return _default_output()
+        return _default_output(degraded=True)
 
 
-def _default_output() -> dict:
-    return {
+def _default_output(*, degraded: bool = False) -> dict:
+    out: dict[str, Any] = {
         "emotional_summary": (
             "You feel present and ordinary — at baseline, calmly available, nothing dragging you down."
         ),
@@ -462,5 +329,10 @@ def _default_output() -> dict:
         "availability": "open",
         "dominant_drive": "mild social presence",
         "somatic": "Relaxed, no tension she can name.",
+        "attention_bias": "takes the message at face value",
+        "effort_budget": "normal",
         "interpretation_bias": "Read generously; meet them as yourself at rest.",
     }
+    if degraded:
+        out["degraded"] = True
+    return out
