@@ -37,7 +37,6 @@ _MAX_FREETIME_LOG = 200
 # Cadence: while awake and not under crushing sleep pressure.
 # Auto-sleep in the sim owns recovery; FREETIME must not permanently refuse
 # when adenosine is high (that blocked the only autonomous loop).
-_OREXIN_FLOOR      = 2   # skip only if deeply hypo-aroused
 _ADENOSINE_SKIP    = 9   # skip active FREETIME only near forced sleep
 _MIN_INTERVAL_S    = 1800  # never fire more often than every 30 minutes
 
@@ -296,6 +295,7 @@ def _context_from_last_context(session_ts: float) -> dict | None:
         "encoder": last.get("encoder") or {},
         "relationship_modifier": last.get("relationship_modifier"),
         "sim_snapshot": last.get("sim_snapshot") or {},
+        "body_state": last.get("body_state") or {},
         "big5": last.get("big5") or {},
         "assembly": last.get("assembly") or {},
         "insula": last.get("insula") or {},
@@ -479,6 +479,12 @@ def format_freetime_markdown(session: dict) -> str:
         lines.append("")
         lines.append(json.dumps(ctx.get("sim_snapshot") or {}, indent=2)[:4000])
         lines.append("")
+        body = ctx.get("body_state") or {}
+        if isinstance(body, dict) and body.get("prompt_block"):
+            lines.append("## Compiled body state")
+            lines.append("")
+            lines.append(str(body["prompt_block"]))
+            lines.append("")
         lines.append("## Insula")
         lines.append("")
         lines.append(json.dumps(ctx.get("insula") or {}, indent=2))
@@ -572,11 +578,7 @@ def should_fire(sim: Sim) -> bool:
         log("FREETIME", "Sleeping — skipping active free-time.")
         return False
     snapshot = sim.snapshot()
-    orexin   = snapshot.get("orexin",   {}).get("normalized", 5)
-    adenosine = snapshot.get("adenosine", {}).get("normalized", 5)
-    if orexin < _OREXIN_FLOOR:
-        log("FREETIME", f"Orexin too low ({orexin}) — skipping.")
-        return False
+    adenosine = snapshot.get("adenosine", {}).get("normalized", 2)
     if adenosine >= _ADENOSINE_SKIP:
         log("FREETIME", f"Adenosine near sleep threshold ({adenosine}) — skipping (sim will sleep).")
         return False
@@ -617,27 +619,43 @@ async def run_freetime(sim: Sim) -> None:
     tools_used: list[dict] = []
 
     # ── 1. Consolidation ──────────────────────────────────────────────────────
+    from src.config.config import load_config
     from src.hippocampus.hippocampus import (
-        build_kag_context, consolidate, consolidate_relationship,
-        sliding_rag_write
+        apply_consolidation,
+        build_kag_context,
+        consolidate,
+        consolidate_relationship,
+        sliding_rag_write,
     )
 
     kag_context = await asyncio.to_thread(build_kag_context)
 
-    # Relationship consolidation — one per tracked person
+    # Relationship consolidation — existing files PLUS configured primary user
+    # so cold starts / post-erase runs actually bootstrap <username>.md.
+    people: set[str] = set()
     if os.path.exists(RELATIONSHIP_DIR):
         for fname in os.listdir(RELATIONSHIP_DIR):
-            if not fname.endswith(".md"):
-                continue
-            person = fname[:-3]
-            try:
-                await asyncio.to_thread(consolidate_relationship, person)
-            except Exception as e:
-                log("FREETIME/REL", f"Error consolidating {person}: {e}")
+            if fname.endswith(".md"):
+                people.add(fname[:-3].lower())
+    cfg_user = (load_config().get("username") or "").strip().lower()
+    if cfg_user:
+        people.add(cfg_user)
+
+    for person in sorted(people):
+        try:
+            await asyncio.to_thread(consolidate_relationship, person)
+        except Exception as e:
+            log("FREETIME/REL", f"Error consolidating {person}: {e}")
 
     try:
         reflection = await asyncio.to_thread(consolidate, kag_context)
-        log("FREETIME", f"Consolidation: {reflection.get('reflection_summary', '')[:80]}")
+        if not reflection.get("skipped"):
+            written = await asyncio.to_thread(apply_consolidation, reflection)
+            log(
+                "FREETIME",
+                f"Consolidation: rag={written['rag_written']} kag={written['kag_written']} "
+                f"summary={reflection.get('reflection_summary', '')[:80]}",
+            )
     except Exception as e:
         log("FREETIME/CONSOLIDATE", f"Error: {e}")
 
@@ -645,52 +663,48 @@ async def run_freetime(sim: Sim) -> None:
     synthetic_message = _build_synthetic_message(sim)
     log("FREETIME", f"Input: {synthetic_message}")
 
-    # ── 3. Pillar chain ───────────────────────────────────────────────────────
-    from src.brain.encoder import encode
-    from src.brain.insula import run_insula
-    from src.brain.hippocampus_pillar import run_hippocampus
-    from src.brain.pfc import run_pfc, build_system_prompt, _load_identity, _load_customization
-    from src.brain.context_assembly import assemble_window_context, assemble_rag_context
-    from src.hippocampus.hippocampus import (
-        build_rag_context_dual, sliding_rag_query
-    )
+    # ── 3. Shared pillar chain (locked in sync with pipeline.run_turn) ────────
+    from src.brain.pfc import build_system_prompt
     from src.brain.pipeline import (
-        _load_decoder_window, _load_prior_emotional_state
+        _load_decoder_window,
+        _save_prior_emotional_state,
+        run_pillar_chain,
     )
     from src.brain.stage_direction import visible_speech
 
     decoder_window = _load_decoder_window()
-
-    encoder_output = await asyncio.to_thread(encode, synthetic_message, decoder_window[-10:])
-    await asyncio.to_thread(sim.apply_chemistry_from_encoder, encoder_output, 1.0)
-
-    decoded = await asyncio.to_thread(sim.snapshot)
-    big5    = sim.get_big5()
-    prior   = _load_prior_emotional_state()
-    insula_output = await asyncio.to_thread(run_insula, decoded, big5, prior)
-
-    kag_ctx, sliding_res, (semi_recent, historical) = await asyncio.gather(
-        asyncio.to_thread(build_kag_context, synthetic_message),
-        asyncio.to_thread(sliding_rag_query, synthetic_message),
-        asyncio.to_thread(build_rag_context_dual, synthetic_message),
-    )
-    experiences = "\n".join(filter(None, [semi_recent, historical]))
-
-    window_ctx, rag_ctx = await asyncio.gather(
-        asyncio.to_thread(assemble_window_context, decoder_window),
-        asyncio.to_thread(assemble_rag_context, sliding_res, experiences),
+    pillars = await run_pillar_chain(
+        stimulus=synthetic_message,
+        retrieval_query=synthetic_message,
+        decoder_window=decoder_window,
+        prior_history=decoder_window[-10:],
+        sim=sim,
+        relationship_modifier=1.0,
+        turn_depth=len(decoder_window),
+        emit_stream=False,
     )
 
-    context_output = await asyncio.to_thread(run_hippocampus, insula_output, window_ctx, rag_ctx)
-    pfc_output     = await asyncio.to_thread(run_pfc, insula_output, context_output, synthetic_message, big5)
+    encoder_output = pillars["encoder_output"]
+    decoded = pillars["decoded"]
+    body_state = pillars["body_state"]
+    big5 = pillars["big5"]
+    insula_output = pillars["insula_output"]
+    kag_ctx = pillars["kag_context"]
+    sliding_res = pillars["sliding_result"]
+    experiences = pillars["experiences_result"]
+    window_ctx = pillars["window_context"]
+    rag_ctx = pillars["rag_context"]
+    scene_block = pillars["scene_block"]
+    context_output = pillars["context_output"]
+    pfc_output = pillars["pfc_output"]
 
     from src.brain.time_context import format_host_time_block
 
-    system_prompt = build_system_prompt(insula_output, context_output, pfc_output)
+    system_prompt = build_system_prompt(
+        insula_output, context_output, pfc_output, scene_block=scene_block
+    )
     if kag_ctx:
         system_prompt += f"\n\n[Memory]\n{kag_ctx}"
-    # Synthetic message already states day/time; system block keeps mouth aligned
-    # with the same wall clock the sim circadian uses.
     system_prompt += "\n\n" + format_host_time_block(
         last_activity_ts=_last_freetime_ts() or None,
     )
@@ -698,7 +712,6 @@ async def run_freetime(sim: Sim) -> None:
 
     # ── 4. Mina LLM call with tool dispatch loop ──────────────────────────────
     messages: list[dict] = [{"role": "system", "content": system_prompt}]
-    # Include recent window context
     for m in decoder_window[-6:]:
         if m.get("role") not in ("user", "assistant") or not m.get("content"):
             continue
@@ -721,6 +734,7 @@ async def run_freetime(sim: Sim) -> None:
             max_tokens=1024,
             tools=FREETIME_TOOLS,
             tool_choice="auto",
+            call_label="freetime_mouth",
         )
         choice = resp.choices[0]
         msg    = choice.message
@@ -782,6 +796,7 @@ async def run_freetime(sim: Sim) -> None:
         await asyncio.to_thread(sliding_rag_write, window_with_freetime)
 
     # ── 6. Context assembly dump (same as chat turns) ─────────────────────────
+    _save_prior_emotional_state(insula_output)
     finished_at = time.time()
     try:
         from src.brain.pipeline import _persist_context
@@ -792,6 +807,7 @@ async def run_freetime(sim: Sim) -> None:
             encoder_output=encoder_output,
             relationship_modifier=1.0,
             decoder_snapshot=decoded,
+            body_state=body_state,
             big5=big5,
             window_context=window_ctx,
             rag_context=rag_ctx,
@@ -824,6 +840,7 @@ async def run_freetime(sim: Sim) -> None:
         "encoder": encoder_output or {},
         "relationship_modifier": 1.0,
         "sim_snapshot": decoded or {},
+        "body_state": body_state or {},
         "big5": big5 or {},
         "assembly": {
             "window_context": window_ctx or "",

@@ -170,25 +170,35 @@ def handle_record_diary(args: dict) -> str:
 
 def handle_eat(args: dict, sim) -> str:
     description = args.get("description", "something").strip()
-    # Reward: small dopamine + serotonin bump; hunger relief: ghrelin phasic down
-    sim.apply_delta("dopamine",   1.5, source="eat")
-    sim.apply_delta("serotonin",  0.8, source="eat")
-    sim.apply_delta("ghrelin",   -80.0, source="eat")  # ghrelin in pM; eating suppresses it
+    # Unified 0–10 scale: gentle comfort + reward bump from eating
+    sim.apply_delta("dopamine",   0.45, source="eat")
+    sim.apply_delta("serotonin",  0.30, source="eat")
+    sim.apply_delta("endorphins", 0.50, source="eat")
+    if hasattr(sim, "apply_drive"):
+        sim.apply_drive("hedonic_comfort", 0.6, source="eat")
     return f"You eat {description}."
 
 
 def handle_drink(args: dict, sim) -> str:
     description = args.get("description", "something").strip()
     desc_lower = description.lower()
-    if any(w in desc_lower for w in ("coffee", "espresso", "caffeine")):
-        sim.apply_delta("norepinephrine", 1.2, source="drink")
-        sim.apply_delta("dopamine",       0.8, source="drink")
-    elif any(w in desc_lower for w in ("beer", "wine", "alcohol", "whiskey", "vodka")):
-        sim.apply_delta("gaba",           1.5, source="drink")
-        sim.apply_delta("dopamine",       1.0, source="drink")
-    elif any(w in desc_lower for w in ("tea", "herbal")):
-        sim.apply_delta("serotonin",      0.3, source="drink")
-    # Water: no significant neurochemical delta, but vasopressin relief
+    if any(w in desc_lower for w in ("coffee", "espresso", "caffeine", "latte", "matcha")):
+        # Caffeine: alertness lift + temporary adenosine sleep-pressure relief
+        sim.apply_delta("norepinephrine",  0.90, source="drink")
+        sim.apply_delta("dopamine",        0.50, source="drink")
+        sim.apply_delta("adenosine",      -0.75, source="drink")
+    elif any(w in desc_lower for w in ("beer", "wine", "alcohol", "whiskey", "vodka", "cocktail")):
+        # Alcohol: mild anxiolysis + loose warmth
+        sim.apply_delta("crh",            -0.70, source="drink")
+        sim.apply_delta("norepinephrine", -0.50, source="drink")
+        sim.apply_delta("endorphins",      0.65, source="drink")
+        sim.apply_delta("dopamine",        0.35, source="drink")
+    elif any(w in desc_lower for w in ("tea", "herbal", "chamomile")):
+        sim.apply_delta("serotonin",       0.30, source="drink")
+        sim.apply_delta("crh",            -0.30, source="drink")
+    else:
+        # Water / plain drink: subtle freshening
+        sim.apply_delta("norepinephrine",  0.10, source="drink")
     return f"You drink {description}."
 
 
@@ -197,12 +207,21 @@ def handle_do_action(args: dict, sim) -> str:
     description = args.get("description", "")
     act_lower   = (activity + " " + description).lower()
     if any(w in act_lower for w in ("exercise", "run", "walk", "yoga", "gym", "workout")):
-        sim.apply_delta("dopamine",      1.5, source="do_action")
-        sim.apply_delta("norepinephrine", 2.0, source="do_action")
-        sim.apply_delta("serotonin",     1.0, source="do_action")
+        sim.apply_delta("endorphins",      1.20, source="do_action")
+        sim.apply_delta("dopamine",        0.85, source="do_action")
+        sim.apply_delta("norepinephrine",  0.80, source="do_action")
+        sim.apply_delta("crh",            -0.60, source="do_action")
+        if hasattr(sim, "apply_drive"):
+            sim.apply_drive("hedonic_comfort", 1.2, source="do_action")
     elif any(w in act_lower for w in ("read", "book", "writing", "draw", "music", "create")):
-        sim.apply_delta("dopamine",      0.8, source="do_action")
-        sim.apply_delta("serotonin",     0.5, source="do_action")
+        sim.apply_delta("dopamine",        0.60, source="do_action")
+        sim.apply_delta("serotonin",       0.40, source="do_action")
+        if hasattr(sim, "apply_drive"):
+            sim.apply_drive("hedonic_comfort", 0.6, source="do_action")
+    elif any(w in act_lower for w in ("shower", "bath", "stretch", "meditat", "nap", "rest")):
+        sim.apply_delta("crh",            -0.50, source="do_action")
+        sim.apply_delta("endorphins",      0.45, source="do_action")
+        sim.apply_delta("serotonin",       0.30, source="do_action")
     return f"You {activity}. {description}".strip()
 
 

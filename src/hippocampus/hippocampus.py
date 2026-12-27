@@ -101,12 +101,20 @@ def _select_knowledge_files(stimulus: str, fnames: list[str]) -> list[str]:
         return fnames
 
     candidates = []
+    valid_names = []
+    total_chars = 0
     for fname in fnames:
         content = read_knowledge(fname)
         if content:
             candidates.append(f"=== {fname} ===\n{content}")
+            valid_names.append(fname)
+            total_chars += len(content)
     if not candidates:
         return []
+
+    # Small knowledge base: include directly without burning an extra LLM call.
+    if len(valid_names) <= 3 and total_chars <= 4000:
+        return valid_names
 
     prompt = (
         f"Current stimulus:\n{stimulus}\n\n"
@@ -122,15 +130,16 @@ def _select_knowledge_files(stimulus: str, fnames: list[str]) -> list[str]:
                 {"role": "user", "content": prompt},
             ],
             temperature=0.0,
+            call_label="kag_select",
         )
         raw = resp.choices[0].message.content.strip()
         raw = re.sub(r"```(?:json)?", "", raw).strip().rstrip("`").strip()
         selected = json.loads(raw)
         if isinstance(selected, list):
-            return [f for f in selected if f in fnames]
+            return [f for f in selected if f in valid_names]
     except Exception:
         pass
-    return fnames
+    return valid_names
 
 
 def build_kag_context(query: str = "", *, include_identity: bool = True) -> str:
@@ -686,6 +695,15 @@ def consolidate(kag_context: str) -> dict:
     since_ts   = con_state.get("last_consolidated_ts", 0.0)
     new_entries = _read_conversation_since(since_ts)
 
+    if not new_entries:
+        return {
+            "reflection_summary": "",
+            "rag_entries": [],
+            "kag_updates": {},
+            "followups": [],
+            "skipped": True,
+        }
+
     history_lines = []
     for entry in new_entries:
         role    = entry.get("role", "?")
@@ -696,9 +714,7 @@ def consolidate(kag_context: str) -> dict:
 
     user_content = "\n\n---\n\n".join([
         kag_context,
-        "## Conversation Since Last Consolidation\n" + (
-            "\n".join(history_lines) if history_lines else "(nothing new)"
-        ),
+        "## Conversation Since Last Consolidation\n" + "\n".join(history_lines),
     ])
 
     response = chat_create(
@@ -708,6 +724,7 @@ def consolidate(kag_context: str) -> dict:
             {"role": "user",   "content": user_content},
         ],
         temperature=0.5,
+        call_label="consolidate",
     )
     raw    = response.choices[0].message.content or ""
     result = {
@@ -732,8 +749,77 @@ def consolidate(kag_context: str) -> dict:
         if isinstance(parsed, list):
             result["followups"] = parsed
 
-    _save_consolidation_state({"last_consolidated_ts": time.time()})
+    if raw.strip():
+        _save_consolidation_state({"last_consolidated_ts": time.time()})
     return result
+
+
+def _safe_knowledge_filename(raw_key: str) -> str | None:
+    """Validate 'KNOWLEDGE/<file>.md' keys and reject path traversal."""
+    if not isinstance(raw_key, str) or not raw_key.startswith("KNOWLEDGE/"):
+        return None
+    sub = raw_key[len("KNOWLEDGE/"):].strip()
+    if not sub or "/" in sub or "\\" in sub or ".." in sub:
+        return None
+    if not sub.endswith(".md"):
+        sub += ".md"
+    if not re.match(r"^[A-Za-z0-9._-]+$", sub):
+        return None
+    return sub
+
+
+def apply_consolidation(result: dict) -> dict:
+    """
+    Persist parsed consolidation output into episodic RAG and KAG files.
+
+    Returns {"rag_written": int, "kag_written": list[str]}.
+    """
+    rag_written = 0
+    kag_written: list[str] = []
+    if not isinstance(result, dict):
+        return {"rag_written": 0, "kag_written": []}
+
+    # 1. Episodic RAG entries → mina_experiences
+    for entry in result.get("rag_entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        text = str(entry.get("text") or "").strip()
+        if not text:
+            continue
+        meta = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+        clean_meta = {
+            str(k): v for k, v in meta.items()
+            if isinstance(v, (str, int, float, bool))
+        }
+        clean_meta.setdefault("type", "episodic")
+        rag_add(text, clean_meta)
+        rag_written += 1
+
+    # 2. KAG updates (REFLECTION.md append, PENDING.md write, KNOWLEDGE/*.md write)
+    for key, val in (result.get("kag_updates") or {}).items():
+        if val is None or not isinstance(val, str):
+            continue
+        content = val.strip()
+        if not content or content.lower() == "null":
+            continue
+
+        if key == "REFLECTION.md":
+            os.makedirs(KAG_DIR, exist_ok=True)
+            path = os.path.join(KAG_DIR, "REFLECTION.md")
+            ts_str = time.strftime("%Y-%m-%d %H:%M")
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(f"\n## {ts_str}\n\n{content}\n")
+            kag_written.append("REFLECTION.md")
+        elif key == "PENDING.md":
+            write_kag("PENDING.md", content + "\n")
+            kag_written.append("PENDING.md")
+        elif isinstance(key, str) and key.startswith("KNOWLEDGE/"):
+            fname = _safe_knowledge_filename(key)
+            if fname:
+                write_knowledge(fname, content + "\n")
+                kag_written.append(f"KNOWLEDGE/{fname}")
+
+    return {"rag_written": rag_written, "kag_written": kag_written}
 
 
 # ── Relationship memory ───────────────────────────────────────────────────────
@@ -924,6 +1010,7 @@ def _run_relationship_llm(system_prompt: str, user_content: str) -> tuple[str, d
                 {"role": "user",   "content": user_content},
             ],
             temperature=0.6,
+            call_label="relationship",
         )
         raw = response.choices[0].message.content or ""
         return _parse_relationship_output(raw)
@@ -957,17 +1044,27 @@ Same format: blockquote prose + score lines.
 """
 
 
+_REL_BOOTSTRAP_MIN_MESSAGES = 6
+
+
 def consolidate_relationship(owner_name: str, sleeping: bool = False) -> None:
     rel_state  = _load_relationship_state()
     now        = time.time()
     last_ts    = rel_state.get("last_short_term_ts", 0.0)
     time_since = now - last_ts
 
-    if not sleeping and time_since < 22 * 3600:
-        return
-
     conv_entries = _read_conversation_since(last_ts)
     if not conv_entries:
+        return
+
+    # Cold-start bootstrap: if no relationship file exists yet, allow the first
+    # short-term consolidation once there is a real exchange (>= 6 messages),
+    # rather than pinning get_relationship_modifier() at 0.1 for 22 hours.
+    is_bootstrap = (last_ts == 0.0 and not read_relationship(owner_name).strip())
+    if is_bootstrap:
+        if len(conv_entries) < _REL_BOOTSTRAP_MIN_MESSAGES:
+            return
+    elif not sleeping and time_since < 22 * 3600:
         return
 
     conv_block      = _format_conversation_block(conv_entries)
