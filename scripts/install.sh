@@ -294,11 +294,11 @@ main() {
   if [[ "$SETUP_ONLY" != "--setup-only" ]]; then
     if [[ ! -f "$REPO_DIR/.env" ]]; then
       echo "Note: $REPO_DIR/.env not found (optional)."
-      echo "Chat uses headless grok CLI auth — no XAI_API_KEY required for turns."
+      echo "Chat uses headless Antigravity CLI (agy) — no API key required for turns."
     fi
-    if ! command -v grok >/dev/null 2>&1 && [[ ! -x "$HOME/.grok/bin/grok" ]]; then
-      echo "WARNING: Grok Build CLI not found (expected grok on PATH or ~/.grok/bin/grok)."
-      echo "Install/login with Grok Build before chatting."
+    if ! command -v agy >/dev/null 2>&1 && [[ ! -x "/opt/homebrew/bin/agy" ]] && [[ ! -x "$HOME/.local/bin/agy" ]]; then
+      echo "WARNING: Antigravity CLI not found (expected agy on PATH)."
+      echo "Install and sign in with 'agy login' before chatting."
     fi
     if [[ "$OS" == "Darwin" ]]; then
       /bin/launchctl enable "gui/$(id -u)/$LABEL" || true

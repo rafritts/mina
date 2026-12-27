@@ -28,12 +28,13 @@ def get_conversation_file() -> str:
 
 
 # ── LLM configuration ────────────────────────────────────────────────────────
-# Primary path: headless Grok Build CLI (see src/application/infra/client.py).
-# CLI auth only — log in with `grok login`. XAI_API_KEY is unused for chat_create.
-# Optional overrides: GROK_BIN, GROK_MODEL, MINA_GROK_CWD, MINA_GROK_TIMEOUT_MS.
+# Primary path: headless Antigravity CLI (`agy`, Gemini Helium — see
+# src/application/infra/client.py). CLI auth only — sign in with `agy login`.
+# Optional overrides: MINA_LLM_BACKEND (agy|grok), AGY_BIN, MINA_AGY_MODEL /
+# AGY_MODEL, MINA_ONESHOT_CWD, MINA_AGY_TIMEOUT_MS.
 
-MODEL         = os.getenv("MODEL",         "grok-4.3")  # label only; CLI default model used
-CONTEXT_MODEL = os.getenv("CONTEXT_MODEL", "grok-4.3")  # cheaper pillar calls (label)
+MODEL         = os.getenv("MODEL",         "gemini-helium")  # resolved with reasoning_effort -> gemini-helium-{effort}
+CONTEXT_MODEL = os.getenv("CONTEXT_MODEL", "gemini-helium")  # pillar calls
 BASE_URL      = os.getenv("BASE_URL",      "https://api.x.ai/v1")  # freetime web/x search only
 API_KEY       = os.getenv("XAI_API_KEY",   os.getenv("OPENAI_API_KEY", "sk-placeholder"))
 
@@ -65,12 +66,13 @@ def load_big5() -> dict[str, float]:
     return {k: float(user.get(k, defaults[k])) for k in defaults}
 
 
-# CLI --reasoning-effort values. "none" is not accepted; treat it as low.
+# Reasoning effort values (mapped to gemini-helium-{effort} on agy, or --reasoning-effort on grok).
+# "none" is not accepted; treat it as low.
 _REASONING_EFFORTS = ("low", "medium", "high", "xhigh")
 
 
 def load_reasoning_effort() -> str:
-    """Grok reasoning effort for every headless call. config.json key, default low."""
+    """Reasoning effort for every headless LLM call. config.json key, default low."""
     raw = load_config().get("reasoning_effort", "low")
     effort = str(raw).strip().lower() if raw is not None else "low"
     if effort == "none":

@@ -1,6 +1,6 @@
 # SETUP.md — Mina (for humans and LLM agents)
 
-Operational setup for a working local Mina: chemistry sim + FastAPI + Next UI + headless Grok Build CLI.
+Operational setup for a working local Mina: chemistry sim + FastAPI + Next UI + headless Antigravity CLI (`agy`, Gemini Helium).
 
 If anything here conflicts with `docs/architecture.md` or code under `src/`, **prefer the code** and update this file.
 
@@ -12,8 +12,8 @@ You are done when all of the following hold:
 
 1. `curl -sf http://127.0.0.1:5100/health` → `{"status":"ok"}` (or equivalent).
 2. UI answers on `http://localhost:2050/` (or `MINA_UI_PORT`).
-3. `grok` is available and logged in (`grok login` once).
-4. A chat message in the UI returns a Mina reply (pipeline completes; multi-minute latency is normal).
+3. `agy` is available and signed in (`agy login` once).
+4. A chat message in the UI returns a Mina reply (pipeline completes across the 5 pillars + mouth).
 5. Optional but recommended: Ollama embeddings up so RAG is not empty.
 
 ---
@@ -26,7 +26,7 @@ You are done when all of the following hold:
 | Python | **≥ 3.13** (see `.python-version`) |
 | [uv](https://github.com/astral-sh/uv) | On `PATH` or common install paths (`~/.local/bin`, `~/.cargo/bin`) |
 | Node.js + npm | **20+** |
-| [Grok Build CLI](https://grok.x.ai) | Binary `grok` on `PATH` **or** `~/.grok/bin/grok` |
+| Antigravity CLI (`agy`) | Binary `agy` on `PATH` (e.g. `/opt/homebrew/bin/agy`), signed in via `agy login` |
 | Ollama (recommended) | `http://localhost:11434`, model `embeddinggemma:latest` for Chroma embeddings |
 
 Package manager rules for this monorepo:
@@ -47,35 +47,33 @@ Creates `.venv` and installs: FastAPI, uvicorn, chromadb, openai (client types /
 
 ---
 
-## 2. Grok Build auth (required for chat)
+## 2. Antigravity CLI auth (required for chat)
 
-Turns use **headless `grok` oneshots**, not `XAI_API_KEY` in the pipeline child.
+Turns use **headless `agy` oneshots** backed by **Gemini Helium** (`gemini-helium-{low|medium|high|xhigh}` from `config.json`'s `reasoning_effort`), not API keys in the child process.
 
 ```bash
-# Install Grok Build if needed, then:
-grok login
+# Sign in once if needed:
+agy login
 # Verify:
-command -v grok || test -x "$HOME/.grok/bin/grok"
+command -v agy && agy login --status
 ```
 
 Isolation (already implemented in `src/application/infra/client.py`):
 
-| Path | Purpose |
-|------|---------|
-| `~/.grok` | Interactive Grok (auth, your sessions) — do not point Mina here for oneshot storage |
-| `~/.mina/grok` | Child `GROK_HOME`; `auth.json` / `config.toml` symlinked from `~/.grok`; oneshot sessions deleted after each call |
-| `~/.mina/oneshot` | Child cwd so repo `AGENTS.md` is not injected |
+- Prompts stream via `--input-format stream-json --output-format stream-json` (stdin/stdout NDJSON — no `ARG_MAX` limits).
+- Built-in CLI shell/file/web/MCP tools are denied per invocation via inline `--settings` (`toolPermission: "strict"`, `agentMode: ""`, `sharedServer: "off"`, explicit `permissions.deny`).
+- Child cwd is `~/.mina/oneshot` so repo `AGENTS.md` / rules are not injected.
+- Each ephemeral `conversation_id` is deleted immediately afterward via `agy conversations clean --yes <id>`.
 
 Overrides (optional env):
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `GROK_BIN` | auto-detect | Path to `grok` binary |
-| `MINA_GROK_HOME` | `~/.mina/grok` | Isolated Grok home for oneshots only |
-| `MINA_GROK_CWD` | `~/.mina/oneshot` | Oneshot working directory |
-| `MINA_GROK_TIMEOUT_MS` | `180000` | Per-call timeout |
-
-Do **not** set process-wide `GROK_HOME` to Mina’s isolation path for interactive use unless the operator explicitly wants that.
+| `MINA_LLM_BACKEND` | `agy` | Headless CLI backend (`agy` or legacy `grok`) |
+| `AGY_BIN` | auto-detect | Path to `agy` binary |
+| `MINA_AGY_MODEL` / `AGY_MODEL` | `gemini-helium-{effort}` | Override `agy --model` slug |
+| `MINA_ONESHOT_CWD` | `~/.mina/oneshot` | Oneshot working directory |
+| `MINA_AGY_TIMEOUT_MS` | `180000` | Per-call timeout |
 
 ---
 
@@ -92,9 +90,8 @@ Do **not** set process-wide `GROK_HOME` to Mina’s isolation path for interacti
 # MINA_UI_PORT=2050
 # MINA_BACKEND_HOST=127.0.0.1
 
-# Labels only (CLI uses logged-in default model)
-# MODEL=grok-4.3
-# CONTEXT_MODEL=grok-4.3
+# Optional model override (default resolves gemini-helium-{reasoning_effort})
+# MINA_AGY_MODEL=gemini-helium-low
 ```
 
 `main.py` loads `.env` before importing config-backed modules.
@@ -111,7 +108,7 @@ Do **not** set process-wide `GROK_HOME` to Mina’s isolation path for interacti
 }
 ```
 
-`reasoning_effort` is sent on every headless Grok call (`low`, `medium`, `high`, or `xhigh`). Omitted or `none` means `low`.
+`reasoning_effort` selects the Gemini Helium effort tier on every headless call (`low`, `medium`, `high`, or `xhigh` → `gemini-helium-{effort}`). Omitted or `none` means `low`.
 
 Optional Big 5 overrides (0–100); omitted keys use defaults in `src/config/config.py`:
 
@@ -262,15 +259,13 @@ curl -s http://127.0.0.1:5100/v1/chat/completions \
   | head -c 800; echo
 ```
 
-Expect chat latency on the order of **tens of seconds to a few minutes** (encoder + 3 pillars + context assembly + mouth, each a Grok oneshot).
+Expect chat latency on the order of **~10–25 seconds** (encoder + 3 parallel pillars + mouth, each a headless `agy` Gemini Helium oneshot).
 
-Check oneshot isolation after a turn:
+Check oneshot cleanup after a turn:
 
 ```bash
-# Should stay small / empty of long-lived session dirs under Mina home
-ls -la ~/.mina/grok/sessions 2>/dev/null || true
-# Interactive pile should not grow from Mina oneshots
-# (old path was ~/.grok/sessions/%2Fhome%2F...%2F.mina%2Foneshot — obsolete)
+# Ephemeral Mina oneshot conversations are deleted automatically after each call:
+agy conversations list
 ```
 
 ---
@@ -300,13 +295,13 @@ ls -la ~/.mina/grok/sessions 2>/dev/null || true
 | Symptom | Likely cause | Fix |
 |---------|--------------|-----|
 | 503 on chat | Sim not set / backend not `main.py` | Start via `main.py` or `mina start`, not bare uvicorn without `set_sim` |
-| Chat errors / empty | `grok` missing or not logged in | Install CLI, `grok login` |
-| Timeout mid-turn | Slow model / hung oneshot | Raise `MINA_GROK_TIMEOUT_MS`; check `mina logs -f` |
+| Chat errors / empty | `agy` missing or not signed in | Install Antigravity CLI, run `agy login` |
+| Timeout mid-turn | Slow model / hung oneshot | Raise `MINA_AGY_TIMEOUT_MS`; check `mina logs -f` |
 | Port in use | Stale process | `mina stop`; `scripts/run.sh` frees ports; or `fuser -k 5100/tcp 2050/tcp` |
 | UI stale after code change | Production serves last `npm run build` | `mina rebuild` or `mina restart` |
 | Empty memory / embed errors | Ollama down / wrong model | Start Ollama, pull `embeddinggemma:latest` |
 | Chemistry death spiral | Old state / bad params | `mina reset`; inspect `src/sim/params.py` EVENT_GAIN / sleep thresholds |
-| Sessions filling `~/.grok` | Pre-isolation build or wrong GROK_HOME | Use current client.py; do not set child env to interactive home |
+| Ephemeral conversations accumulating | Cleanup skipped/failed | Check `agy conversations list`; run `agy conversations clean` |
 
 ---
 
@@ -318,16 +313,16 @@ uv run pytest
 # Integration / live LLM tests may be marked; avoid unless requested
 ```
 
-Primary unit coverage today is sim stability-oriented; full turn pipeline tests need live Grok.
+Primary unit coverage covers sim dynamics, interoception, consolidation, MCP tools, and the `agy` client; full turn pipeline tests need live `agy` auth.
 
 ---
 
 ## 13. Agent checklist (first session on a machine)
 
 ```text
-[ ] Python 3.13+, uv, Node 20+, grok CLI present
+[ ] Python 3.13+, uv, Node 20+, agy CLI present
 [ ] uv sync
-[ ] grok login
+[ ] agy login
 [ ] config.json with username
 [ ] Optional: .env, CUSTOMIZATION.md, Ollama
 [ ] ./scripts/install.sh  OR  main.py + npm run dev

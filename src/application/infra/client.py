@@ -1,37 +1,106 @@
 """
-LLM client — headless Grok Build CLI (same pattern as Kaiya).
+LLM client — headless Antigravity CLI (`agy`) backed by Gemini Helium
+(with optional legacy Grok Build CLI fallback via `MINA_LLM_BACKEND=grok`).
 
-All modules import chat_create() from here. Spawns `grok` with --prompt-file
-(never puts large prompts on argv — Linux ARG_MAX). CLI auth only: never
-passes XAI_API_KEY / OpenAI keys into the child.
+All modules import chat_create() from here.
 
-Oneshots set GROK_HOME to ~/.mina/grok (override: MINA_GROK_HOME) so session
-transcripts do not pollute the interactive ~/.grok tree. Auth/config are
-symlinked from ~/.grok. Each completed oneshot session is deleted afterward
-(Grok Build has no ephemeral flag).
+Antigravity (`agy`) transport (default):
+- Streams the prompt via stdin (`--input-format stream-json --output-format stream-json`)
+  so large prompts never hit OS ARG_MAX limits and no temp prompt files are required.
+- Pins Gemini Helium (`gemini-helium-{low|medium|high|xhigh}` from `config.json`
+  `reasoning_effort`, overrideable via `MINA_AGY_MODEL` / `AGY_MODEL` or `config.json`
+  `"model"`).
+- Locks down built-in CLI tools & MCP servers per invocation via inline `--settings`
+  (`toolPermission: "strict"`, `agentMode: ""`, `sharedServer: "off"`, explicit
+  `permissions.deny` across command/file/url/mcp) and runs in isolated `~/.mina/oneshot`.
+- Uses `--json-schema` for concrete schemas (such as `_MOUTH_SCHEMA`), while generic
+  `response_format={"type": "json_object"}` calls rely on strict JSON prompting
+  (avoiding Gemini's empty-object collapse on propertyless `{"type": "object"}` schemas).
+- Deletes each ephemeral `conversation_id` afterward via `agy conversations clean --yes`
+  so Mina never clutters the user's conversation history.
 
 chat_create() accepts OpenAI-style kwargs and returns an OpenAI-compatible
-response object so call sites stay unchanged.
+response object so all call sites stay unchanged.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
 
 from src.application.infra.plain_text import strip_image_markup
-from src.config.config import MODEL, BASE_URL, API_KEY, load_reasoning_effort
+from src.config.config import (
+    API_KEY,
+    BASE_URL,
+    MODEL,
+    load_config,
+    load_reasoning_effort,
+)
 
-__all__ = ["get_client", "chat_create", "MODEL", "BASE_URL", "API_KEY", "grok_bin"]
+__all__ = [
+    "get_client",
+    "chat_create",
+    "MODEL",
+    "BASE_URL",
+    "API_KEY",
+    "llm_backend",
+    "agy_bin",
+    "grok_bin",
+    "resolve_agy_model",
+    "LLMCLIError",
+    "AgyCLIError",
+    "GrokCLIError",
+]
+
+_SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+_CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL)
+_AGY_CLEAN_LOCK = threading.Lock()
+
+_LEGACY_MODEL_PLACEHOLDERS = frozenset({
+    "",
+    "gemini-helium",
+    "grok-4.3",
+    "grok-4-1-fast-reasoning",
+    "sk-placeholder",
+})
+
 
 # ---------------------------------------------------------------------------
-# Paths / binary (mirrors kaiya ui/src/lib/agent/paths.ts + grok-oneshot.ts)
+# Provider selection & paths
 # ---------------------------------------------------------------------------
+
+def llm_backend() -> str:
+    """Return active headless CLI backend: 'agy' (default) or 'grok'."""
+    raw = os.getenv("MINA_LLM_BACKEND")
+    if not raw:
+        cfg_val = load_config().get("llm_backend")
+        raw = str(cfg_val) if cfg_val else "agy"
+    backend = raw.strip().lower()
+    return "grok" if backend == "grok" else "agy"
+
+
+def agy_bin() -> str:
+    if os.getenv("AGY_BIN"):
+        return os.environ["AGY_BIN"]
+    which = shutil.which("agy")
+    if which:
+        return which
+    for candidate in (
+        Path("/opt/homebrew/bin/agy"),
+        Path("/usr/local/bin/agy"),
+        Path.home() / ".local" / "bin" / "agy",
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    return "agy"
+
 
 def grok_bin() -> str:
     if os.getenv("GROK_BIN"):
@@ -46,14 +115,128 @@ def grok_bin() -> str:
 
 
 def oneshot_cwd() -> Path:
-    """Isolated cwd outside the git tree so project AGENTS.md is never loaded."""
-    if os.getenv("MINA_GROK_CWD"):
-        d = Path(os.environ["MINA_GROK_CWD"]).expanduser().resolve()
+    """Isolated cwd outside the git tree so project AGENTS.md / rules are never loaded."""
+    raw = os.getenv("MINA_ONESHOT_CWD") or os.getenv("MINA_GROK_CWD")
+    if raw:
+        d = Path(raw).expanduser().resolve()
     else:
         d = Path.home() / ".mina" / "oneshot"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
+
+def _normalize_helium_slug(slug: str, effort: str) -> str:
+    s = slug.strip()
+    if s.lower() in ("gemini-helium", "helium"):
+        return f"gemini-helium-{effort}"
+    return s
+
+
+def resolve_agy_model(model: str | None = None) -> str:
+    """
+    Resolve the `agy --model` slug for this call.
+
+    Precedence:
+      1. `MINA_AGY_MODEL` or `AGY_MODEL` env var
+      2. `config.json` `"model"` key (when set and non-placeholder)
+      3. Explicit caller `model` arg if it names a concrete `agy` slug
+         (not `"gemini-helium"` or legacy Grok placeholders)
+      4. `gemini-helium-{reasoning_effort}` from `config.json` (default `gemini-helium-low`)
+    """
+    effort = load_reasoning_effort()
+
+    env_model = os.getenv("MINA_AGY_MODEL") or os.getenv("AGY_MODEL")
+    if env_model and env_model.strip():
+        return _normalize_helium_slug(env_model, effort)
+
+    cfg_model = load_config().get("model")
+    if isinstance(cfg_model, str) and cfg_model.strip():
+        cleaned = cfg_model.strip()
+        if cleaned.lower() not in _LEGACY_MODEL_PLACEHOLDERS:
+            return _normalize_helium_slug(cleaned, effort)
+
+    if model and isinstance(model, str):
+        cleaned = model.strip()
+        if cleaned.lower() not in _LEGACY_MODEL_PLACEHOLDERS and not cleaned.lower().startswith("grok"):
+            return _normalize_helium_slug(cleaned, effort)
+
+    return f"gemini-helium-{effort}"
+
+
+def _timeout_sec() -> float:
+    raw = os.getenv("MINA_AGY_TIMEOUT_MS") or os.getenv("MINA_GROK_TIMEOUT_MS") or "180000"
+    try:
+        ms = int(raw)
+    except ValueError:
+        ms = 180_000
+    return max(5.0, ms / 1000.0)
+
+
+def _agy_oneshot_settings() -> dict[str, Any]:
+    """
+    Strict per-invocation `agy --settings` override.
+
+    Blocks all built-in shell, filesystem, URL, browser, and MCP tools (including
+    Mina's own MCP server) so headless LLM calls remain pure text/JSON completions.
+    """
+    return {
+        "agentMode": "",
+        "toolPermission": "strict",
+        "sharedServer": "off",
+        "notifications": False,
+        "showTips": False,
+        "showFeedbackSurvey": False,
+        "disableSlashCommands": True,
+        "permissions": {
+            "allow": [],
+            "deny": [
+                "command(*)",
+                "read_file(*)",
+                "write_file(*)",
+                "read_url(*)",
+                "execute_url(*)",
+                "download_url(*)",
+                "mcp(*)",
+            ],
+        },
+    }
+
+
+def _agy_child_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.setdefault("CI", "1")
+    env["AGY_CLI_GRAPHICS"] = "off"
+    env["AGY_CLI_OSC94"] = "off"
+    for key in ("XAI_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"):
+        env.pop(key, None)
+    return env
+
+
+def _discard_agy_conversation(conversation_id: str | None, bin_path: str | None = None) -> None:
+    """
+    Delete a completed oneshot conversation from `agy`'s local store so Mina
+    does not clutter the user's conversation list or disk space.
+    """
+    if not conversation_id or not isinstance(conversation_id, str):
+        return
+    cid = conversation_id.strip()
+    if not _SAFE_CONV_ID_RE.match(cid):
+        return
+    try:
+        with _AGY_CLEAN_LOCK:
+            subprocess.run(
+                [bin_path or agy_bin(), "conversations", "clean", "--yes", cid],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Legacy Grok Build CLI helpers (optional fallback via MINA_LLM_BACKEND=grok)
+# ---------------------------------------------------------------------------
 
 def oneshot_grok_home() -> Path:
     """
@@ -122,16 +305,7 @@ def _bootstrap_mina_grok_home(mina_home: Path) -> None:
     (mina_home / "sessions").mkdir(parents=True, exist_ok=True)
 
 
-def _timeout_sec() -> float:
-    raw = os.getenv("MINA_GROK_TIMEOUT_MS", "180000")
-    try:
-        ms = int(raw)
-    except ValueError:
-        ms = 180_000
-    return max(5.0, ms / 1000.0)
-
-
-def _child_env() -> dict[str, str]:
+def _grok_child_env() -> dict[str, str]:
     env = dict(os.environ)
     env.setdefault("CI", "1")
     # Isolate session storage to Mina only — never touch interactive ~/.grok sessions.
@@ -142,12 +316,7 @@ def _child_env() -> dict[str, str]:
 
 
 def _discard_oneshot_session(session_id: str | None, grok_home: Path) -> None:
-    """
-    Remove a headless oneshot session directory.
-
-    Grok Build always persists sessions; there is no ephemeral flag. Delete
-    after the JSON payload is in hand so Mina does not accumulate transcripts.
-    """
+    """Remove a headless Grok oneshot session directory after parse."""
     if not session_id or not isinstance(session_id, str):
         return
     sid = session_id.strip()
@@ -240,7 +409,7 @@ def _format_messages_body(messages: list[dict]) -> str:
 
 
 def _tools_section(tools: list[dict]) -> str:
-    """Describe host-owned function tools for the model (not Grok Build builtins)."""
+    """Describe host-owned function tools for the model (not CLI builtin tools)."""
     specs = []
     for t in tools:
         if not isinstance(t, dict):
@@ -253,7 +422,7 @@ def _tools_section(tools: list[dict]) -> str:
         })
     return (
         "## Host tools\n"
-        "You cannot invoke Grok Build shell/file tools. Put the full reply the user "
+        "You cannot invoke CLI shell, file, web, or MCP tools. Put the full reply the user "
         "reads in content in the same object as any tool_calls. The host shows that "
         "text, then runs the tools. Never leave content empty.\n\n"
         + json.dumps(specs, indent=2)
@@ -287,7 +456,7 @@ _WHEN_WHAT_ITEM: dict[str, Any] = {
     "required": ["when", "what"],
 }
 
-# Mouth reply: voice + optional host tools + live scene snapshot (Kaiya pattern).
+# Mouth reply: voice + optional host tools + live scene snapshot.
 _MOUTH_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -357,11 +526,12 @@ def _build_prompt(
     tools: list[dict] | None,
     *,
     mouth: bool = False,
+    json_object: bool = False,
 ) -> str:
     if mouth or tools:
         preamble = (
-            "Follow the instructions exactly. Do not use Grok Build filesystem, shell, "
-            "or web tools. Reply only with the structured JSON required by the schema."
+            "Follow the instructions exactly. Do not use any CLI filesystem, shell, "
+            "web, or MCP tools. Reply only with the structured JSON required by the schema."
         )
         body = _format_messages_body(messages)
         parts = [preamble, ""]
@@ -378,10 +548,18 @@ def _build_prompt(
             ])
         parts.append(body)
         return "\n".join(parts)
-    preamble = (
-        "Follow the instructions exactly. Do not use tools. "
-        "Reply with only the requested output — no preamble."
-    )
+
+    if json_object:
+        preamble = (
+            "Follow the instructions exactly. Do not call any tools. "
+            "Reply with ONLY a single valid JSON object matching the instructions — "
+            "no markdown code fences, no preamble, no trailing commentary."
+        )
+    else:
+        preamble = (
+            "Follow the instructions exactly. Do not call any tools. "
+            "Reply with only the requested output — no preamble."
+        )
     return "\n".join([preamble, "", _format_messages_body(messages)])
 
 
@@ -447,16 +625,17 @@ class _Usage:
         self.prompt_tokens = int(u.get("input_tokens") or u.get("prompt_tokens") or 0)
         self.completion_tokens = int(u.get("output_tokens") or u.get("completion_tokens") or 0)
         self.total_tokens = int(u.get("total_tokens") or (self.prompt_tokens + self.completion_tokens))
-        self.reasoning_tokens = int(u.get("reasoning_tokens") or 0)
+        self.reasoning_tokens = int(u.get("thinking_tokens") or u.get("reasoning_tokens") or 0)
         self.cached_prompt_text_tokens = int(
-            u.get("cache_read_input_tokens")
+            u.get("cache_read_tokens")
+            or u.get("cache_read_input_tokens")
             or u.get("cached_prompt_text_tokens")
             or 0
         )
 
 
 class _CompatResponse:
-    """OpenAI ChatCompletion-shaped response from a headless grok run."""
+    """OpenAI ChatCompletion-shaped response from a headless CLI run."""
 
     __slots__ = ("choices", "usage", "raw")
 
@@ -474,13 +653,100 @@ class _CompatResponse:
 
 
 # ---------------------------------------------------------------------------
-# Spawn + parse (kaiya grok-oneshot)
+# Errors & output parsing
 # ---------------------------------------------------------------------------
 
-class GrokCLIError(RuntimeError):
+class LLMCLIError(RuntimeError):
     def __init__(self, message: str, code: str = "exit"):
         super().__init__(message)
         self.code = code
+
+
+class AgyCLIError(LLMCLIError):
+    pass
+
+
+class GrokCLIError(LLMCLIError):
+    pass
+
+
+def _strip_json_fences(text: str) -> str:
+    """Unwrap ```json ... ``` fences when a model wraps JSON output in markdown."""
+    s = text.strip()
+    m = _CODE_FENCE_RE.match(s)
+    if m:
+        return m.group(1).strip()
+    return s
+
+
+def _extract_structured(payload: dict) -> dict | list | None:
+    for key in ("structured_output", "structuredOutput"):
+        val = payload.get(key)
+        if isinstance(val, (dict, list)):
+            return val
+    return None
+
+
+def parse_agy_stream_output(stdout: str) -> tuple[dict, str | None]:
+    """
+    Parse `agy --output-format stream-json` NDJSON (or single `--output-format json`
+    envelope) into `(result_payload, conversation_id)`.
+    """
+    trimmed = stdout.strip()
+    if not trimmed:
+        return {}, None
+
+    conv_id: str | None = None
+    result_payload: dict | None = None
+    delta_chunks: list[str] = []
+
+    for raw_line in trimmed.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+
+        if isinstance(obj.get("conversation_id"), str) and obj["conversation_id"].strip():
+            conv_id = obj["conversation_id"].strip()
+
+        ev = obj.get("event")
+        if ev == "result" and isinstance(obj.get("result"), dict):
+            result_payload = obj["result"]
+            rcid = result_payload.get("conversation_id")
+            if isinstance(rcid, str) and rcid.strip():
+                conv_id = rcid.strip()
+        elif ev == "step_update" and isinstance(obj.get("step_update"), dict):
+            su = obj["step_update"]
+            scid = su.get("conversation_id")
+            if isinstance(scid, str) and scid.strip():
+                conv_id = scid.strip()
+            if su.get("step_type") == "agent_response" and isinstance(su.get("text_delta"), str):
+                delta_chunks.append(su["text_delta"])
+        elif ev is None and ("status" in obj or "response" in obj or "structured_output" in obj):
+            # Single JSON envelope (`--output-format json`)
+            result_payload = obj
+
+    if result_payload is not None:
+        return result_payload, conv_id
+
+    try:
+        obj = json.loads(trimmed)
+        if isinstance(obj, dict):
+            rcid = obj.get("conversation_id")
+            if isinstance(rcid, str) and rcid.strip():
+                conv_id = rcid.strip()
+            return obj, conv_id
+    except json.JSONDecodeError:
+        pass
+
+    if delta_chunks:
+        return {"response": "".join(delta_chunks)}, conv_id
+    return {"response": trimmed}, conv_id
 
 
 def parse_grok_json_output(stdout: str) -> dict:
@@ -512,20 +778,16 @@ def parse_grok_json_output(stdout: str) -> dict:
 
 
 def _extract_text(payload: dict) -> str:
-    if isinstance(payload.get("structuredOutput"), (dict, list)):
-        # Prefer structured object when present; still keep string form for callers.
-        so = payload["structuredOutput"]
-        if isinstance(so, (dict, list)):
-            # If tool-call envelope, handle separately.
-            if isinstance(so, dict) and "tool_calls" in so:
-                return ""
-            return json.dumps(so, ensure_ascii=False)
-    text = payload.get("text")
-    if isinstance(text, str) and text.strip():
-        return text
-    result = payload.get("result")
-    if isinstance(result, str) and result.strip():
-        return result
+    so = _extract_structured(payload)
+    if isinstance(so, (dict, list)):
+        # If tool-call envelope, handled separately by _parse_tool_envelope.
+        if isinstance(so, dict) and "tool_calls" in so:
+            return ""
+        return json.dumps(so, ensure_ascii=False)
+    for key in ("response", "text", "result"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
     return ""
 
 
@@ -545,14 +807,15 @@ def _parse_tool_envelope(payload: dict) -> tuple[str, list[_ToolCall] | None, di
     Return (content, tool_calls, raw_mouth_dict) from structured mouth/tool output.
     raw_mouth_dict is the full parsed object when available (for scene fields).
     """
-    so = payload.get("structuredOutput")
+    so = _extract_structured(payload)
     data = so if isinstance(so, dict) else None
     if data is None:
         raw_text = _extract_text(payload).strip()
         if not raw_text:
             return "", None, None
+        cleaned = _strip_json_fences(raw_text)
         try:
-            data = json.loads(raw_text)
+            data = json.loads(cleaned)
         except json.JSONDecodeError:
             return raw_text, None, None
     if not isinstance(data, dict):
@@ -582,6 +845,118 @@ def _parse_tool_envelope(payload: dict) -> tuple[str, list[_ToolCall] | None, di
     return content, tool_calls or None, data
 
 
+# ---------------------------------------------------------------------------
+# Antigravity CLI oneshot runner (primary)
+# ---------------------------------------------------------------------------
+
+def _schema_has_concrete_properties(json_schema: dict | None) -> bool:
+    """
+    Return True when json_schema defines concrete properties (or non-object type).
+    Gemini structured output collapses bare `{"type": "object"}` with no properties
+    into `{}`; only enforce `--json-schema` when a real schema is provided.
+    """
+    if not isinstance(json_schema, dict):
+        return False
+    if json_schema.get("type") != "object":
+        return True
+    props = json_schema.get("properties")
+    return isinstance(props, dict) and bool(props)
+
+
+def run_agy_oneshot(
+    prompt: str,
+    *,
+    json_schema: dict | None = None,
+    model: str | None = None,
+    timeout_sec: float | None = None,
+) -> dict:
+    """
+    Spawn headless `agy` for a single completion via stdin/stdout stream-json.
+    Returns the terminal `result` JSON envelope and deletes the ephemeral conversation.
+    """
+    cwd = oneshot_cwd()
+    bin_path = agy_bin()
+    timeout = timeout_sec if timeout_sec is not None else _timeout_sec()
+    child_env = _agy_child_env()
+    model_slug = resolve_agy_model(model)
+
+    schema_dir: str | None = None
+    conv_id: str | None = None
+    try:
+        args = [
+            bin_path,
+            "--model", model_slug,
+            "--input-format", "stream-json",
+            "--output-format", "stream-json",
+            "--disable-slash-commands",
+            "--print-timeout", f"{max(5, int(timeout))}s",
+            "--settings", json.dumps(_agy_oneshot_settings(), separators=(",", ":")),
+        ]
+        if _schema_has_concrete_properties(json_schema):
+            schema_dir = tempfile.mkdtemp(prefix="mina-agy-schema-")
+            schema_file = os.path.join(schema_dir, "schema.json")
+            with open(schema_file, "w", encoding="utf-8") as f:
+                json.dump(json_schema, f)
+            args.extend(["--json-schema", schema_file])
+
+        stdin_payload = json.dumps(
+            {"event": "user", "message": {"content": prompt}},
+            ensure_ascii=False,
+        ) + "\n"
+
+        try:
+            proc = subprocess.run(
+                args,
+                input=stdin_payload,
+                cwd=str(cwd),
+                env=child_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout + 10.0,
+            )
+        except FileNotFoundError as e:
+            raise AgyCLIError(
+                f"agy binary not found ({bin_path}). Install Antigravity CLI and sign in with `agy login`.",
+                "spawn",
+            ) from e
+        except subprocess.TimeoutExpired as e:
+            raise AgyCLIError(f"agy timed out after {timeout:.0f}s", "timeout") from e
+
+        stdout = proc.stdout or ""
+        stderr = proc.stderr or ""
+        payload, conv_id = parse_agy_stream_output(stdout)
+
+        status = str(payload.get("status") or "").upper()
+        err_msg = str(payload.get("error") or "").strip()
+        if status and status != "SUCCESS":
+            detail = err_msg or (stderr.strip() or stdout.strip())[-500:]
+            raise AgyCLIError(
+                f"agy returned status={status}{(': ' + detail) if detail else ''}",
+                status.lower(),
+            )
+
+        has_body = bool(_extract_text(payload).strip()) or (_extract_structured(payload) is not None)
+        if proc.returncode != 0 and not has_body:
+            tail = (err_msg or stderr.strip() or stdout.strip())[-500:]
+            raise AgyCLIError(
+                f"agy exited {proc.returncode}{(': ' + tail) if tail else ''}",
+                "exit",
+            )
+        if not has_body:
+            raise AgyCLIError("agy returned empty output", "empty")
+
+        return payload
+    finally:
+        if conv_id:
+            _discard_agy_conversation(conv_id, bin_path=bin_path)
+        if schema_dir:
+            shutil.rmtree(schema_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Legacy Grok Build CLI oneshot runner (fallback when MINA_LLM_BACKEND=grok)
+# ---------------------------------------------------------------------------
+
 def run_grok_oneshot(
     prompt: str,
     *,
@@ -599,7 +974,7 @@ def run_grok_oneshot(
     grok_home = oneshot_grok_home()
     bin_path = grok_bin()
     timeout = timeout_sec if timeout_sec is not None else _timeout_sec()
-    child_env = _child_env()
+    child_env = _grok_child_env()
 
     prompt_dir = tempfile.mkdtemp(prefix="mina-oneshot-")
     prompt_file = os.path.join(prompt_dir, "prompt.txt")
@@ -607,10 +982,6 @@ def run_grok_oneshot(
         with open(prompt_file, "w", encoding="utf-8") as f:
             f.write(prompt)
 
-        # Tool strip: `--tools ""` is a no-op (CLI treats empty as "use
-        # defaults" and leaves the full Build toolset). Real empty toolset:
-        # allow one dummy, then deny it plus always-on MCP meta-tools.
-        # Host tools stay prompt+json-schema only (not CLI builtins).
         args = [
             bin_path,
             "--prompt-file", prompt_file,
@@ -626,15 +997,10 @@ def run_grok_oneshot(
         ]
         if json_schema is not None:
             args.extend(["--json-schema", json.dumps(json_schema)])
-        # One knob for every call: config.json reasoning_effort (default low).
         args.extend(["--reasoning-effort", load_reasoning_effort()])
-        # Only pass model when explicitly overridden via GROK_MODEL or a non-placeholder.
         grok_model = os.getenv("GROK_MODEL") or None
         if grok_model:
             args.extend(["--model", grok_model])
-        elif model and model not in ("grok-4.3", "grok-4-1-fast-reasoning", "sk-placeholder"):
-            # Allow call-site model if it looks like a CLI-capable id the user set.
-            pass  # CLI default is preferred; API model names often fail on Build CLI
 
         try:
             proc = subprocess.run(
@@ -657,10 +1023,7 @@ def run_grok_oneshot(
         stderr = proc.stderr or ""
         payload = parse_grok_json_output(stdout)
 
-        # Prefer a usable payload even on non-zero exit (e.g. max-turns with JSON).
-        has_body = bool(_extract_text(payload).strip()) or isinstance(
-            payload.get("structuredOutput"), (dict, list)
-        )
+        has_body = bool(_extract_text(payload).strip()) or (_extract_structured(payload) is not None)
         if proc.returncode != 0 and not has_body:
             tail = (stderr.strip() or stdout.strip())[-500:]
             raise GrokCLIError(
@@ -670,7 +1033,6 @@ def run_grok_oneshot(
         if not has_body:
             raise GrokCLIError("grok returned empty output", "empty")
 
-        # Drop the persisted oneshot session (payload already parsed in memory).
         sid = payload.get("sessionId") or payload.get("session_id")
         _discard_oneshot_session(sid if isinstance(sid, str) else None, grok_home)
         return payload
@@ -691,14 +1053,15 @@ def get_client():
     Kept so old imports do not crash; prefer chat_create().
     """
     raise RuntimeError(
-        "get_client() removed — Mina uses headless Grok Build CLI via chat_create(). "
+        "get_client() removed — Mina uses headless Antigravity CLI (`agy`) via chat_create(). "
         "See src/application/infra/client.py."
     )
 
 
 def chat_create(**kwargs) -> _CompatResponse:
     """
-    OpenAI-compatible chat completion via headless `grok` (Kaiya oneshot pattern).
+    OpenAI-compatible chat completion via headless `agy` (Gemini Helium by default)
+    or legacy `grok` (when `MINA_LLM_BACKEND=grok`).
 
     Accepts the same kwargs as openai.chat.completions.create() and returns
     an object with choices[0].message.content / .tool_calls and .usage.
@@ -721,34 +1084,53 @@ def chat_create(**kwargs) -> _CompatResponse:
     response_format = kwargs.pop("response_format", None)
     kwargs.pop("reasoning_effort", None)  # config.json, not per call
     kwargs.pop("stream", None)
-    # Discard remaining unknown kwargs
     kwargs.clear()
 
     use_mouth = mouth or bool(raw_tools)
     stats_label = call_label or ("mouth" if use_mouth else "llm")
+
+    rf_type: str | None = None
+    explicit_schema: dict | None = None
+    if isinstance(response_format, str):
+        rf_type = response_format
+    elif isinstance(response_format, dict):
+        rf_type = response_format.get("type")
+        if rf_type == "json_schema":
+            js = response_format.get("json_schema")
+            if isinstance(js, dict) and isinstance(js.get("schema"), dict):
+                explicit_schema = js["schema"]
+
+    wants_json_object = (not use_mouth) and (rf_type == "json_object")
+
     prompt = _build_prompt(
         raw_messages,
         raw_tools if raw_tools else None,
         mouth=use_mouth,
+        json_object=wants_json_object,
     )
 
     json_schema: dict | None = None
     if use_mouth:
         json_schema = _MOUTH_SCHEMA
-    elif response_format:
-        # Call sites request JSON; constrain to an object when type is json_object.
-        rf_type = response_format if isinstance(response_format, str) else (
-            response_format.get("type") if isinstance(response_format, dict) else None
-        )
-        if rf_type == "json_object":
-            json_schema = {"type": "object"}
+    elif explicit_schema is not None:
+        json_schema = explicit_schema
+    elif wants_json_object:
+        json_schema = {"type": "object"}
 
-    payload = run_grok_oneshot(
-        prompt,
-        json_schema=json_schema,
-        model=model,
-        max_turns=1,
-    )
+    backend = llm_backend()
+    if backend == "grok":
+        payload = run_grok_oneshot(
+            prompt,
+            json_schema=json_schema,
+            model=model,
+            max_turns=1,
+        )
+    else:
+        payload = run_agy_oneshot(
+            prompt,
+            json_schema=json_schema,
+            model=model,
+        )
 
     usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else None
 
@@ -760,12 +1142,16 @@ def chat_create(**kwargs) -> _CompatResponse:
         _record_tokens(stats_label, resp)
         return resp
 
-    # Prefer structuredOutput dump for json_object calls when text is empty
     text = _extract_text(payload)
-    if not text and isinstance(payload.get("structuredOutput"), dict):
-        text = json.dumps(payload["structuredOutput"], ensure_ascii=False)
     if not text:
-        raise GrokCLIError("grok returned empty text", "empty")
+        so = _extract_structured(payload)
+        if isinstance(so, dict):
+            text = json.dumps(so, ensure_ascii=False)
+    if wants_json_object and text:
+        text = _strip_json_fences(text)
+    if not text:
+        err_cls = GrokCLIError if backend == "grok" else AgyCLIError
+        raise err_cls(f"{backend} returned empty text", "empty")
     resp = _CompatResponse(text, None, usage, raw=payload)
     _record_tokens(stats_label, resp)
     return resp

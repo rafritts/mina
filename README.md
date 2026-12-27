@@ -81,11 +81,13 @@ Pillars are **sequential and cumulative**. Chat and FREETIME share one `run_pill
 
 ### LLM transport
 
-All chat/pillar calls go through **`src/application/infra/client.py` → headless Grok Build CLI** (`grok --prompt-file`), not the Nori SDK and not API keys in the child process.
+All chat/pillar calls go through **`src/application/infra/client.py` → headless Antigravity CLI (`agy`)** backed by **Gemini Helium** (`gemini-helium-{low|medium|high|xhigh}` mapped from `config.json`'s `reasoning_effort`, overrideable via `MINA_AGY_MODEL` / `AGY_MODEL` or `config.json` `"model"`). Optional legacy Grok Build fallback remains available via `MINA_LLM_BACKEND=grok`.
 
-- Auth: interactive `grok login` (shared via symlink of `auth.json` / `config.toml`).
-- Sessions: child `GROK_HOME` = `~/.mina/grok` (override `MINA_GROK_HOME`); each oneshot session dir is deleted after parse so interactive `~/.grok/sessions` is not polluted.
-- CWD for oneshots: `~/.mina/oneshot` (override `MINA_GROK_CWD`) so project `AGENTS.md` is never loaded into headless runs.
+- Auth: interactive `agy login` (cached CLI credentials — no API keys passed into the child process).
+- Streaming I/O: prompts stream over stdin (`--input-format stream-json --output-format stream-json`), avoiding OS `ARG_MAX` limits.
+- Tool/MCP lockdown: each invocation passes inline `--settings` with `toolPermission: "strict"`, `agentMode: ""`, `sharedServer: "off"`, and explicit `permissions.deny` across `command(*)`, `read_file(*)`, `write_file(*)`, URL, and `mcp(*)` so Mina cannot invoke CLI tools or recursively call her own MCP server.
+- Sessions: each ephemeral `conversation_id` is deleted immediately afterward via `agy conversations clean --yes <id>` so Mina does not clutter your conversation history.
+- CWD for oneshots: `~/.mina/oneshot` (override `MINA_ONESHOT_CWD`) so project `AGENTS.md` / repo rules are never loaded into headless runs.
 - Optional `XAI_API_KEY` only for FREETIME web/x search via the Responses-style API path — not for the main turn pipeline.
 
 **Do not introduce Nori** for Mina turns. Architecture decision: raw CLI oneshots only.
@@ -112,7 +114,7 @@ mina/
 │   ├── hippocampus/        # RAG/KAG/relationship store + consolidation
 │   ├── freetime/           # Solitary loop + tools
 │   ├── gateway/            # FastAPI server
-│   ├── application/infra/  # Grok client, stream bus, history, events
+│   ├── application/infra/  # Headless agy/Helium client, stream bus, history, events
 │   └── config/             # Paths, MODEL labels, Big 5 defaults
 ├── ui/                     # Next.js 16 chat + control + admin
 ├── scripts/                # install.sh, run.sh, mina CLI
@@ -296,7 +298,7 @@ When changing behavior:
 - Perception schema → encoder contract + chemistry axis weights together.
 - Voice / self → `identity/MINA.md`.
 - Turn orchestration / scene / tools → `src/brain/`.
-- Never point interactive `GROK_HOME` at Mina-only isolation unless the user asks; oneshots already isolate under `~/.mina/grok`.
+- Keep headless `agy` oneshots strictly tool-denied and clean up ephemeral conversation IDs after each call.
 
 ---
 
