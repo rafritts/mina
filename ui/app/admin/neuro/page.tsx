@@ -15,6 +15,13 @@ export default function NeuroPage() {
   const { state, error } = useStatePoller()
   const [pending, setPending] = useState<Record<string, number>>({})
   const [saving, setSaving] = useState<Record<string, boolean>>({})
+  const [resetting, setResetting] = useState(false)
+  const [toast, setToast] = useState<{ text: string; ok: boolean } | null>(null)
+
+  const showToast = (text: string, ok: boolean) => {
+    setToast({ text, ok })
+    window.setTimeout(() => setToast(null), 2600)
+  }
 
   if (!state) {
     return (
@@ -29,6 +36,26 @@ export default function NeuroPage() {
         />
       </div>
     )
+  }
+
+  const resetAllChemistry = async () => {
+    if (
+      !confirm(
+        'Reset all Core 10 chemistry, phasic spikes, upstream drives, receptors, and mood carryover back to clean Big-5 baseline? Keeps chat & memory.',
+      )
+    ) {
+      return
+    }
+    setResetting(true)
+    try {
+      await apiFetch('/api/state/reset', { method: 'POST' })
+      setPending({})
+      showToast('Chemistry reset to clean baseline', true)
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Reset failed', false)
+    } finally {
+      setResetting(false)
+    }
   }
 
   const save = async (field: string) => {
@@ -66,6 +93,15 @@ export default function NeuroPage() {
             chemical’s circadian setpoint.
           </p>
         </div>
+        <button
+          type="button"
+          className="btn btn-danger btn-sm shrink-0"
+          onClick={() => void resetAllChemistry()}
+          disabled={resetting}
+        >
+          <RotateCcw className="h-3.5 w-3.5" aria-hidden />
+          {resetting ? 'Resetting…' : 'Reset all chemistry'}
+        </button>
       </div>
 
       <div className="grid gap-5 lg:grid-cols-2 mb-6">
@@ -212,6 +248,9 @@ export default function NeuroPage() {
           </div>
         </section>
       </div>
+      {toast ? (
+        <div className={`toast ${toast.ok ? 'toast-ok' : 'toast-err'}`}>{toast.text}</div>
+      ) : null}
     </div>
   )
 }

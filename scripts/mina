@@ -535,6 +535,11 @@ case "$cmd" in
       [[ "$ans" =~ ^[Yy]$ ]] || exit 0
     fi
     rm -f "$RUN_DIR/sim_state.json"
+    rm -f "$RUN_DIR/ui_chat.json"
+    rm -f "$RUN_DIR/scene_context.json"
+    rm -f "$RUN_DIR/last_context.json"
+    rm -f "$RUN_DIR/last_context.md"
+    rm -f "$RUN_DIR/stream.jsonl"
     rm -f "$RUN_DIR/conversation-"*.jsonl
     rm -f "$RUN_DIR/events.jsonl"
     rm -f "$RUN_DIR/history.jsonl"

@@ -471,12 +471,50 @@ async def advance_state(request: Request):
 
 @app.post("/api/state/reset")
 async def reset_state():
-    """Reset chemistry to Big-5 baselines; wake if sleeping. Keeps memory/chat."""
+    """Reset chemistry to Big-5 baselines, clear prior emotional carryover, and wake if sleeping."""
     if _sim is None:
         return JSONResponse(status_code=503, content={"error": "Sim not initialized."})
     norms = _sim.reset_to_baseline()
-    log("GATEWAY", "State reset to baseline.")
+    # Also drop prior_emotional_state so Insula doesn't carry over old mood after a chemistry reset.
+    from pathlib import Path
+    from src.config.config import RUN_DIR
+    prior_emotion = Path(RUN_DIR) / "prior_emotional_state.json"
+    try:
+        if prior_emotion.exists():
+            prior_emotion.unlink()
+    except OSError:
+        pass
+    log("GATEWAY", "State reset to baseline (prior emotional state cleared).")
     return {"ok": True, "sleeping": False, "chemicals": norms}
+
+
+@app.post("/api/factory-reset")
+async def factory_reset():
+    """
+    Full reset: wipe all conversation history, scene, diary, RAG, relationship
+    memory, and free-time sessions, AND reset Core 10 chemistry, drives,
+    receptors, and sleep back to clean Big-5 baselines.
+
+    Keeps identity/MINA.md and config.json.
+    """
+    if _sim is None:
+        return JSONResponse(status_code=503, content={"error": "Sim not initialized."})
+    from src.application.infra.turn_job import is_running
+    if is_running():
+        return JSONResponse(
+            status_code=409,
+            content={"error": "Cannot factory reset while a turn is running."},
+        )
+    from src.brain.pipeline import erase_chat_history
+    erased = erase_chat_history()
+    norms = _sim.reset_to_baseline()
+    log("GATEWAY", f"Full factory reset complete: erased={erased.get('removed')}")
+    return {
+        "ok": True,
+        "sleeping": False,
+        "chemicals": norms,
+        "removed": erased.get("removed", []),
+    }
 
 
 @app.post("/api/conversation/erase")

@@ -51,7 +51,31 @@ export function ToolsSheet({ open, onClose }: { open: boolean; onClose: () => vo
     setBusy('reset')
     try {
       await apiFetch('/api/state/reset', { method: 'POST' })
-      showToast('Reset to baseline', true)
+      showToast('Chemistry reset to baseline', true)
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Failed', false)
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const fullFactoryReset = async () => {
+    if (
+      !confirm(
+        'Full factory reset?\n\nResets ALL chemistry, drives, and receptors to clean Big-5 baseline AND erases all chat, scene, diary, RAG memory, relationship history, and free-time sessions. Keeps identity/MINA.md and config.json.',
+      )
+    ) {
+      return
+    }
+    setBusy('factory')
+    try {
+      await apiFetch('/api/factory-reset', { method: 'POST' })
+      const ev = new CustomEvent('mina:erase-chat', { cancelable: true })
+      window.dispatchEvent(ev)
+      if (!ev.defaultPrevented) {
+        await clearRemoteTranscript()
+      }
+      showToast('Full reset complete — fresh baseline', true)
     } catch (e) {
       showToast(e instanceof Error ? e.message : 'Failed', false)
     } finally {
@@ -177,6 +201,24 @@ export function ToolsSheet({ open, onClose }: { open: boolean; onClose: () => vo
             >
               {busy === 'erase' ? 'Erasing…' : 'Erase conversation history'}
             </Button>
+            <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1.5">
+              <div className="label text-[9.5px] text-danger">Clean slate</div>
+              <Button
+                type="button"
+                variant="destructive"
+                className="btn-block"
+                onClick={() => void fullFactoryReset()}
+                disabled={busy === 'factory'}
+              >
+                {busy === 'factory'
+                  ? 'Resetting everything…'
+                  : 'Full factory reset (chemistry + memory)'}
+              </Button>
+              <p className="m-0 text-[11px] text-faint leading-snug">
+                Resets all Core 10 chemistry, drives, and mood carryover AND wipes chat, scene,
+                diary, RAG, and relationship memory.
+              </p>
+            </div>
           </section>
         </div>
       </Sheet>
