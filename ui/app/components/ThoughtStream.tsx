@@ -246,7 +246,7 @@ function MindBody({ mind, live }: { mind: TurnMind; live: boolean }) {
             {chem.deltaChips.length > 0 ? (
               <>
                 <div className="label mb-1" style={{ opacity: 0.65 }}>
-                  Applied deltas (nM)
+                  Applied deltas (0–10)
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {chem.deltaChips.map((c) => (

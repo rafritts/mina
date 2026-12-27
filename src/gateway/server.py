@@ -65,8 +65,11 @@ def _norm_1(tonic: float, phasic: float, norm_max: float) -> float:
     return (tonic + phasic) / norm_max if norm_max else 0.0
 
 
-def _compute_derived(levels: dict) -> tuple[dict, dict]:
-    """Compute second_order (0-100) and third_order (0-100) from raw levels."""
+def _compute_derived(levels: dict, hour: float | None = None) -> tuple[dict, dict]:
+    """Compute second_order (0-100) and third_order (0-100) from Core 10 levels."""
+    from src.sim.tick import _circadian_offset, _hour_of_day
+
+    eff_hour = _hour_of_day(time.time()) if hour is None else hour
 
     def v(chem: str) -> float:
         """Current normalized value, 0-100 scale."""
@@ -76,20 +79,20 @@ def _compute_derived(levels: dict) -> tuple[dict, dict]:
         p = CHEMICAL_PARAMS.get(chem)
         if not p:
             return 50.0
-        return min(100.0, _norm_1(lvl["tonic"], lvl["phasic"], p["normalization_max"]) * 100.0)
+        return max(0.0, min(100.0, _norm_1(lvl["tonic"], lvl["phasic"], p["normalization_max"]) * 100.0))
 
     def gap(chem: str) -> float:
-        """Deviation from setpoint, -10 to +10 scale."""
+        """Circadian-adjusted deviation from setpoint, -10 to +10 scale."""
         lvl = levels.get(chem)
         if not lvl:
             return 0.0
         p = CHEMICAL_PARAMS.get(chem)
         if not p:
             return 0.0
-        nm = p["normalization_max"]
-        combined = (lvl["tonic"] + lvl["phasic"]) / nm * 10.0
-        setpt = lvl["setpoint"] / nm * 10.0
-        return combined - setpt
+        nm = float(p["normalization_max"])
+        combined = max(0.0, lvl["tonic"] + lvl["phasic"]) / nm * 10.0
+        target = max(0.0, lvl["setpoint"] + _circadian_offset(chem, eff_hour)) / nm * 10.0
+        return combined - target
 
     def clamp(x: float) -> float:
         return round(max(0.0, min(100.0, x)), 1)
@@ -100,41 +103,80 @@ def _compute_derived(levels: dict) -> tuple[dict, dict]:
     epi = v("epinephrine")
     oxy = v("oxytocin")
     crt = v("cortisol")
-    ach = v("acetylcholine")
     end = v("endorphins")
     ade = v("adenosine")
 
-    # OT absolute fraction of max is ~5% at rest (looks "cold"). Center the OT
-    # term on gap so resting OT → neutral ~50 (SPEC-62 DEFECT-4).
+    # Gap-centered components so resting floors (OT ~0.8, END ~1.5) read neutral ~50.
     ot_component = clamp(50.0 + gap("oxytocin") * 8.0)
+    end_component = clamp(50.0 + gap("endorphins") * 8.0)
+    ne_alert = clamp(55.0 + gap("norepinephrine") * 8.0)
 
-    # Weights sum to 1.0 — neutral (all=50) → 50
     second = {
-        "energy":            clamp(ne*0.30 + da*0.25 + ach*0.20 + (100-ade)*0.10 + (100-crt)*0.15),
-        "hedonic_tone":      clamp(ht*0.30 + da*0.25 + end*0.20 + oxy*0.10 + (100-crt)*0.15),
-        "arousal":           clamp(ne*0.45 + epi*0.30 + da*0.25),
-        "social_warmth":     clamp(ot_component*0.40 + ht*0.25 + end*0.15 + (100-crt)*0.20),
-        "cognitive_clarity": clamp(ach*0.40 + ne*0.25 + (100-ade)*0.20 + (100-crt)*0.15),
-        "mood_valence":      clamp(ht*0.30 + da*0.20 + oxy*0.15 + end*0.15 + (100-crt)*0.20),
+        "energy":            clamp(ne_alert*0.30 + da*0.30 + (100-ade)*0.25 + (100-crt)*0.15),
+        "hedonic_tone":      clamp(ht*0.30 + da*0.25 + end_component*0.25 + ot_component*0.10 + (100-crt)*0.10),
+        "arousal":           clamp(ne*0.45 + epi*0.35 + da*0.20),
+        "social_warmth":     clamp(ot_component*0.45 + ht*0.20 + end_component*0.20 + (100-crt)*0.15),
+        "cognitive_clarity": clamp(ne_alert*0.35 + (100-ade)*0.40 + (100-crt)*0.25),
+        "mood_valence":      clamp(ht*0.30 + da*0.20 + ot_component*0.15 + end_component*0.20 + (100-crt)*0.15),
     }
 
-    # Gap-relative pathological signals — near zero at neutral
     third = {
-        "anxiety":           clamp(25.0 + gap("cortisol")*5.0 + gap("norepinephrine")*3.0),
-        "depression":        clamp(20.0 - gap("dopamine")*4.0 - gap("serotonin")*4.0),
-        "boredom":           clamp(50.0 - second["arousal"]*0.30 - second["cognitive_clarity"]*0.20),
-        "loneliness":        clamp(25.0 - gap("oxytocin")*5.0 - (ht - 50.0)*0.10),
-        "flow":              clamp(second["cognitive_clarity"]*0.50 + second["energy"]*0.30 + da*0.20),
-        "physical_distress": clamp(10.0 + gap("cortisol")*3.0),
-        "craving":           clamp(15.0 - gap("dopamine")*4.0),
+        "anxiety":           clamp(18.0 + max(0.0, gap("cortisol"))*6.0 + max(0.0, gap("crh"))*6.0 + max(0.0, gap("norepinephrine"))*3.5),
+        "depression":        clamp(15.0 - gap("dopamine")*4.5 - gap("serotonin")*4.5 - min(0.0, gap("endorphins"))*6.0),
+        "boredom":           clamp(45.0 - second["arousal"]*0.25 - da*0.30),
+        "loneliness":        clamp(20.0 - gap("oxytocin")*5.5 - min(0.0, gap("endorphins"))*7.0),
+        "flow":              clamp(second["cognitive_clarity"]*0.45 + second["energy"]*0.30 + da*0.25),
+        "physical_distress": clamp(10.0 + max(0.0, gap("cortisol"))*4.5 + max(0.0, ade - 65.0)*0.8),
+        "craving":           clamp(15.0 + max(0.0, gap("dopamine"))*5.0 - max(0.0, gap("endorphins"))*3.0),
     }
 
     return second, third
 
 
+def _build_secretion_queue(levels: dict, drives: dict[str, float]) -> list[dict]:
+    """Live view of active decaying phasic releases and Class 2/3 upstream drives."""
+    import math
+    from src.sim.params import DRIVE_PARAMS
+
+    entries: list[dict] = []
+    for name, lvl in levels.items():
+        p = CHEMICAL_PARAMS.get(name)
+        if not p:
+            continue
+        phasic = float(lvl.get("phasic", 0.0))
+        if abs(phasic) < 0.05:
+            continue
+        hl = float(p.get("phasic_half_life_s", 60.0))
+        rate_hr = abs(phasic) * (math.log(2.0) / max(1.0, hl)) * 3600.0
+        entries.append({
+            "chemical": name,
+            "remaining": round(phasic, 3),
+            "rate_per_sim_hour": round(rate_hr, 2),
+        })
+    for dname, val in (drives or {}).items():
+        v = float(val or 0.0)
+        if v < 0.05:
+            continue
+        spec = DRIVE_PARAMS.get(dname, {})
+        hl = float(spec.get("half_life_s", 300.0))
+        rate_hr = v * (math.log(2.0) / max(1.0, hl)) * 3600.0
+        entries.append({
+            "chemical": f"drive:{dname}",
+            "remaining": round(v, 3),
+            "rate_per_sim_hour": round(rate_hr, 2),
+        })
+    entries.sort(key=lambda e: abs(e["remaining"]), reverse=True)
+    return entries
+
+
 def _build_state(sim) -> dict:
+    from src.sim.tick import _hour_of_day
+
     levels, sleeping = sim.raw_snapshot()
-    second, third = _compute_derived(levels)
+    drives = sim.drives_snapshot() if hasattr(sim, "drives_snapshot") else {}
+    eff_now = sim.current_time() if hasattr(sim, "current_time") else time.time()
+    hour = _hour_of_day(eff_now)
+    second, third = _compute_derived(levels, hour=hour)
     sleep = sim.sleep_info() if hasattr(sim, "sleep_info") else {
         "sleeping": sleeping,
         "sleep_elapsed_s": 0.0,
@@ -147,18 +189,23 @@ def _build_state(sim) -> dict:
     receptor_sensitivity = {}
     for name, lvl in levels.items():
         p = CHEMICAL_PARAMS.get(name)
-        if not p or p["class"] == 4:
+        if not p:
             continue
         chemicals[name] = annotate_chemical(
             name,
             tonic=lvl["tonic"],
             phasic=lvl["phasic"],
             setpoint=lvl["setpoint"],
+            hour=hour,
         )
         receptor_sensitivity[name] = round(lvl["sensitivity"], 3)
 
+    body_state = sim.body_state() if hasattr(sim, "body_state") else {}
+
     return {
         "chemicals":          chemicals,
+        "drives":             drives,
+        "body_state":         body_state,
         "sleeping":           sleeping,
         "sleep_elapsed_s":    sleep.get("sleep_elapsed_s", 0.0),
         "sleep_started_at":   sleep.get("sleep_started_at"),
@@ -175,28 +222,32 @@ def _build_state(sim) -> dict:
         "body":               {},
         "receptor_sensitivity": receptor_sensitivity,
         "cascade_queue":      [],
-        "secretion_queue":    [],
+        "secretion_queue":    _build_secretion_queue(levels, drives),
         "allostatic_load":    0.0,
         "cycle_day":          0,
     }
 
 
 def _build_history_snapshot(sim) -> dict:
+    from src.sim.tick import _hour_of_day
+
     levels, sleeping = sim.raw_snapshot()
-    second, third = _compute_derived(levels)
+    eff_now = sim.current_time() if hasattr(sim, "current_time") else time.time()
+    hour = _hour_of_day(eff_now)
+    second, third = _compute_derived(levels, hour=hour)
 
     chemicals: dict[str, float] = {}
     for name, lvl in levels.items():
         p = CHEMICAL_PARAMS.get(name)
-        if not p or p["class"] == 4:
+        if not p:
             continue
-        combined = lvl["tonic"] + lvl["phasic"]
-        chemicals[name] = round(combined / p["normalization_max"] * 10.0, 2)
+        combined = max(0.0, lvl["tonic"] + lvl["phasic"])
+        chemicals[name] = round(combined / float(p["normalization_max"]) * 10.0, 2)
 
     return {
         "ts":           time.time(),
         "chemicals":    chemicals,
-        "second_order": {k: v / 10.0 for k, v in second.items()},  # rescale to 0-10
+        "second_order": {k: v / 10.0 for k, v in second.items()},
         "third_order":  {k: v / 10.0 for k, v in third.items()},
         "sleeping":     sleeping,
     }

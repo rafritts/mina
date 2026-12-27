@@ -1,25 +1,21 @@
 /**
- * The only chemistry slider list (RES-125).
+ * The only chemistry slider list (RES-125) — Core 10 active neurosim variables.
  *
- * Union of the retired Control pane groups and the Lab Chemistry page.
- * `crh` stays under Stress (the Chemistry page), not Other (Control).
- * `substance_p` and `vasopressin` are included; they were Lab-only before.
- * Do not mount a second slider list in a sheet or chat column.
+ * Every chemical listed here is actively driven, biologically distinct, and
+ * compiled into Mina's interoceptive brief. Do not mount a second slider list.
  */
 export const CHEM_EDITOR_GROUPS: { label: string; chemicals: readonly string[] }[] = [
   { label: 'Monoamines', chemicals: ['dopamine', 'serotonin', 'norepinephrine'] },
-  { label: 'Bonding & social', chemicals: ['oxytocin', 'endorphins'] },
-  { label: 'Stress', chemicals: ['cortisol', 'epinephrine', 'crh'] },
-  { label: 'Sleep & clock', chemicals: ['adenosine', 'melatonin', 'orexin'] },
-  { label: 'Other peptides', chemicals: ['anandamide', 'ghrelin', 'substance_p', 'vasopressin'] },
+  { label: 'Bonding & comfort', chemicals: ['oxytocin', 'endorphins'] },
+  { label: 'Stress', chemicals: ['cortisol', 'crh', 'epinephrine'] },
+  { label: 'Sleep & clock', chemicals: ['adenosine', 'melatonin'] },
 ]
 
-/** Flat union. Kept so a later sheet cannot quietly drop a chemical. */
+/** Flat union of Core 10 chemicals. */
 export const CHEM_EDITOR_FIELDS: readonly string[] = CHEM_EDITOR_GROUPS.flatMap(
   (group) => group.chemicals,
 )
 
-/** Control's set plus the two chemicals that used to exist only on the Lab page. */
 const REQUIRED_CHEMICALS = [
   'dopamine',
   'serotonin',
@@ -27,15 +23,10 @@ const REQUIRED_CHEMICALS = [
   'oxytocin',
   'endorphins',
   'cortisol',
-  'epinephrine',
   'crh',
+  'epinephrine',
   'adenosine',
   'melatonin',
-  'orexin',
-  'anandamide',
-  'ghrelin',
-  'substance_p',
-  'vasopressin',
 ] as const
 
 const editorFields = new Set<string>(CHEM_EDITOR_FIELDS)

@@ -16,34 +16,18 @@ export interface RangeEntry {
   implication: string
 }
 
-/** Slider min/max = working units, max ≈ CHEMICAL_PARAMS.normalization_max */
+/** Slider min/max = unified 0–10 physiological working scale */
 export const DISPLAY_RANGES: Record<string, { min: number; max: number; unit: string }> = {
-  dopamine: { min: 0, max: 20, unit: 'nM' },
-  serotonin: { min: 0, max: 15, unit: 'nM' },
-  norepinephrine: { min: 0, max: 20, unit: 'nM' },
-  epinephrine: { min: 0, max: 5, unit: 'nM' },
-  oxytocin: { min: 0, max: 0.3, unit: 'nM' },
-  endorphins: { min: 0, max: 40, unit: 'nM' },
-  cortisol: { min: 0, max: 1200, unit: 'nM' },
-  adenosine: { min: 0, max: 500, unit: 'nM' },
-  melatonin: { min: 0, max: 250, unit: 'nM' },
-  orexin: { min: 0, max: 600, unit: 'nM' },
-  anandamide: { min: 0, max: 8, unit: 'nM' },
-  substance_p: { min: 0, max: 3, unit: 'nM' },
-  vasopressin: { min: 0, max: 12, unit: 'nM' },
-  dynorphin: { min: 0, max: 5, unit: 'nM' },
-  npy: { min: 0, max: 50, unit: 'nM' },
-  crh: { min: 0, max: 200, unit: 'nM' },
-  ghrelin: { min: 0, max: 1200, unit: 'nM' },
-  estradiol: { min: 0, max: 1.5, unit: 'nM' },
-  testosterone: { min: 0, max: 2.5, unit: 'nM' },
-  progesterone: { min: 0, max: 50, unit: 'nM' },
-  bdnf: { min: 0, max: 25, unit: 'nM' },
-  prolactin: { min: 0, max: 80, unit: 'nM' },
-  // Scaffolds / body leftovers (not all emitted by v2 API)
-  acetylcholine: { min: 0, max: 2, unit: 'nM' },
-  gaba: { min: 0, max: 800, unit: 'nM' },
-  glutamate: { min: 0, max: 8000, unit: 'nM' },
+  dopamine: { min: 0, max: 10, unit: '/10' },
+  serotonin: { min: 0, max: 10, unit: '/10' },
+  norepinephrine: { min: 0, max: 10, unit: '/10' },
+  epinephrine: { min: 0, max: 10, unit: '/10' },
+  oxytocin: { min: 0, max: 10, unit: '/10' },
+  endorphins: { min: 0, max: 10, unit: '/10' },
+  crh: { min: 0, max: 10, unit: '/10' },
+  cortisol: { min: 0, max: 10, unit: '/10' },
+  adenosine: { min: 0, max: 10, unit: '/10' },
+  melatonin: { min: 0, max: 10, unit: '/10' },
 }
 
 /** Server chemical entry shape used for chips (subset of ChemicalEntry). */

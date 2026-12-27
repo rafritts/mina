@@ -21,6 +21,7 @@ interface ContextRecord {
   encoder?: Record<string, unknown>
   relationship_modifier?: number
   sim_snapshot?: Record<string, { normalized?: number; setpoint?: number; gap?: number; rate?: number }>
+  body_state?: { posture?: string; prompt_block?: string }
   big5?: Record<string, number>
   assembly?: ContextAssembly
   insula?: Record<string, unknown>
@@ -351,6 +352,14 @@ export default function ContextPage() {
               </div>
             ) : (
               <p className="text-xs value-mono text-faint m-0">(none)</p>
+            )}
+            {record.body_state?.prompt_block && (
+              <div className="mt-4">
+                <div className="label mb-2">Compiled body state (Insula input)</div>
+                <pre className="text-xs leading-relaxed whitespace-pre-wrap break-words value-mono text-secondary m-0">
+                  {record.body_state.prompt_block}
+                </pre>
+              </div>
             )}
             {record.big5 && Object.keys(record.big5).length > 0 && (
               <div className="mt-4">

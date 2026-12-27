@@ -29,7 +29,8 @@ export default function SystemPage() {
     apiFetch<HeartbeatStatus>('/api/heartbeat/status').then(setHeartbeatStatus).catch(() => {})
   }, [])
 
-  const billingPct = billing ? Math.min(100, (billing.used / billing.cap) * 100) : 0
+  const billingPct =
+    billing && billing.cap > 0 ? Math.min(100, (billing.used / billing.cap) * 100) : 0
 
   return (
     <div className="page">

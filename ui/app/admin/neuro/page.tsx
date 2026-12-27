@@ -50,8 +50,8 @@ export default function NeuroPage() {
     <div className="page">
       <h1 className="page-title">Chemistry</h1>
       <p className="page-desc">
-        The only chemistry editor: tonic overrides for the full set (including substance P and
-        vasopressin), plus the secretion queue and receptor sensitivities.
+        The only chemistry editor: tonic overrides on the unified 0–10 physiological scale for the
+        Core 10 chemicals, plus live decaying phasic releases / drives and receptor sensitivities.
       </p>
 
       {CHEM_EDITOR_GROUPS.map(({ label, chemicals }) => (
@@ -76,7 +76,7 @@ export default function NeuroPage() {
               const isDirty = field in pending
               const min = range?.min ?? 0
               const max = entry.norm_max ?? range?.max ?? Math.max(entry.value * 3, 1)
-              const step = max <= 1 ? 0.001 : max <= 20 ? 0.01 : 1
+              const step = max <= 1 ? 0.01 : max <= 10 ? 0.1 : 1
               return (
                 <div key={field} className="px-4 py-3.5 space-y-2">
                   <StatBar
