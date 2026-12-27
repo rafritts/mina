@@ -293,8 +293,23 @@ def sliding_rag_wipe() -> None:
         pass
 
 
+def _clear_chroma_system_cache() -> None:
+    """Clear chromadb's global in-process SharedSystemClient registry after wipe."""
+    try:
+        from chromadb.api.client import SharedSystemClient
+        clear = getattr(SharedSystemClient, "clear_system_cache", None)
+        if callable(clear):
+            clear()
+        else:
+            cache = getattr(SharedSystemClient, "_identifier_to_system", None)
+            if isinstance(cache, dict):
+                cache.clear()
+    except Exception:
+        pass
+
+
 def rag_wipe() -> None:
-    """Drop episodic and sliding RAG, including the on-disk Chroma store."""
+    """Drop episodic and sliding RAG, including the on-disk Chroma store and in-process cache."""
     import shutil
     global _chroma_client, _collection, _sliding_collection
     with _chroma_lock:
@@ -315,12 +330,13 @@ def rag_wipe() -> None:
                     stop()
                 except Exception:
                     pass
-    if os.path.exists(RAG_DIR):
-        shutil.rmtree(RAG_DIR, ignore_errors=True)
-    try:
-        os.remove(SLIDING_SEQ_FILE)
-    except FileNotFoundError:
-        pass
+        _clear_chroma_system_cache()
+        if os.path.exists(RAG_DIR):
+            shutil.rmtree(RAG_DIR, ignore_errors=True)
+        try:
+            os.remove(SLIDING_SEQ_FILE)
+        except FileNotFoundError:
+            pass
 
 
 def _wipe_files_under(root: str) -> list[str]:
@@ -344,18 +360,145 @@ def _wipe_files_under(root: str) -> list[str]:
     return removed
 
 
+def wipe_kag() -> list[str]:
+    return [f"kag/{name}" for name in _wipe_files_under(KAG_DIR)]
+
+
+def wipe_relationships() -> list[str]:
+    return [f"relationship/{name}" for name in _wipe_files_under(RELATIONSHIP_DIR)]
+
+
 def wipe_accumulated_memory() -> list[str]:
     """
-    Everything Mina learned: episodic RAG, the diary, knowledge notes,
-    and who the user is to her. Does not touch identity/MINA.md.
+    Everything Mina learned: episodic RAG, sliding RAG, the diary/reflections,
+    knowledge notes, and who the user is to her. Does not touch identity/MINA.md.
     """
     removed = ["rag"]
     rag_wipe()
-    removed.extend(f"kag/{name}" for name in _wipe_files_under(KAG_DIR))
-    removed.extend(
-        f"relationship/{name}" for name in _wipe_files_under(RELATIONSHIP_DIR)
-    )
+    removed.extend(wipe_kag())
+    removed.extend(wipe_relationships())
     return removed
+
+
+def _dump_chroma_collection(col, *, limit: int = 30) -> tuple[int, list[dict]]:
+    if col is None:
+        return 0, []
+    try:
+        total = int(col.count())
+        if total == 0:
+            return 0, []
+        data = col.get(include=["documents", "metadatas"])
+        ids = data.get("ids") or []
+        docs = data.get("documents") or []
+        metas = data.get("metadatas") or []
+        rows = []
+        for doc_id, doc, meta in zip(ids, docs, metas):
+            m = meta if isinstance(meta, dict) else {}
+            ts = m.get("timestamp")
+            rows.append({
+                "id": str(doc_id),
+                "text": str(doc or ""),
+                "ts": float(ts) if isinstance(ts, (int, float)) else None,
+                "meta": m,
+            })
+        rows.sort(key=lambda r: r["ts"] or 0.0, reverse=True)
+        return total, rows[:limit]
+    except Exception:
+        return 0, []
+
+
+def inspect_memories(username: str = "user") -> dict:
+    """
+    Return a structured snapshot of every memory layer Mina reads on a turn:
+      - decoder_window (short-term conversation buffer)
+      - rag (episodic mina_experiences + sliding mina_sliding)
+      - kag (REFLECTION.md, PENDING.md, KNOWLEDGE/*.md)
+      - relationships (per-person markdown + computed modifier)
+      - conversation_logs (daily jsonl file counts)
+    """
+    import glob as _glob
+
+    # 1. Short-term decoder window
+    win_path = os.path.join(RUN_DIR, "decoder_window.json")
+    window: list[dict] = []
+    try:
+        with open(win_path, encoding="utf-8") as f:
+            raw_win = json.load(f)
+        if isinstance(raw_win, list):
+            window = raw_win
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        window = []
+
+    # 2. Vector RAG (only inspect if RAG_DIR exists so we don't needlessly create sqlite on empty state)
+    exp_count, exp_items = (0, [])
+    sld_count, sld_items = (0, [])
+    if os.path.isdir(RAG_DIR) and os.listdir(RAG_DIR):
+        exp_count, exp_items = _dump_chroma_collection(_get_collection(), limit=25)
+        sld_count, sld_items = _dump_chroma_collection(_get_sliding_collection(), limit=15)
+
+    # 3. KAG files
+    kag_files: list[dict] = []
+    if os.path.isdir(KAG_DIR):
+        for name in ("REFLECTION.md", "PENDING.md"):
+            content = read_kag(name).strip()
+            if content:
+                kag_files.append({"name": name, "chars": len(content), "content": content})
+        for fname in sorted(list_knowledge()):
+            content = read_knowledge(fname).strip()
+            if content:
+                kag_files.append({
+                    "name": f"KNOWLEDGE/{fname}",
+                    "chars": len(content),
+                    "content": content,
+                })
+
+    # 4. Relationships
+    relationships: list[dict] = []
+    if os.path.isdir(RELATIONSHIP_DIR):
+        for fn in sorted(os.listdir(RELATIONSHIP_DIR)):
+            if not fn.endswith(".md"):
+                continue
+            person = fn[:-3]
+            content = read_relationship(person).strip()
+            if content:
+                relationships.append({
+                    "person": person,
+                    "modifier": get_relationship_modifier(person),
+                    "content": content,
+                })
+
+    # 5. Daily conversation logs
+    conv_files = sorted(
+        os.path.basename(p)
+        for p in _glob.glob(os.path.join(RUN_DIR, "conversation-*.jsonl"))
+    )
+
+    return {
+        "decoder_window": {
+            "count": len(window),
+            "messages": window[-20:],
+        },
+        "rag": {
+            "episodic_count": exp_count,
+            "episodic": exp_items,
+            "sliding_count": sld_count,
+            "sliding": sld_items,
+        },
+        "kag": {
+            "count": len(kag_files),
+            "files": kag_files,
+        },
+        "relationships": {
+            "count": len(relationships),
+            "current_user": username,
+            "current_modifier": get_relationship_modifier(username),
+            "items": relationships,
+        },
+        "conversation_logs": {
+            "count": len(conv_files),
+            "files": conv_files,
+        },
+    }
 
 
 def rag_add(text: str, metadata: Optional[dict] = None) -> None:

@@ -5,6 +5,7 @@ import { usePathname } from 'next/navigation'
 import {
   Activity,
   Cpu,
+  Database,
   FlaskConical,
   GitBranch,
   MessageSquare,
@@ -23,6 +24,7 @@ const ICONS: Record<NavIconId, React.ComponentType<{ className?: string }>> = {
   chat: MessageSquare,
   overview: Activity,
   chemistry: FlaskConical,
+  memory: Database,
   freetime: MoonStar,
   trace: GitBranch,
   history: TrendingUp,

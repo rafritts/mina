@@ -871,3 +871,91 @@ async def delete_scene():
     stream_bus.emit("scene_update", {})
     log("GATEWAY", "Live scene cleared.")
     return {"ok": True}
+
+
+# ── /api/memory ───────────────────────────────────────────────────────────────
+
+@app.get("/api/memory")
+async def get_memory():
+    """Inspect every memory store Mina reads: short-term window, RAG, KAG, relationships, scene, logs."""
+    from src.hippocampus.hippocampus import inspect_memories
+    from src.brain.scene_context import load_scene, scene_has_content
+
+    data = await asyncio.to_thread(inspect_memories, _username())
+    sc = load_scene()
+    data["scene"] = {
+        "has_content": scene_has_content(sc),
+        "scene_time": sc.get("scene_time") or "",
+        "timeline_count": len(sc.get("timeline") or []),
+        "plans_count": len(sc.get("plans") or []),
+    }
+    return data
+
+
+@app.delete("/api/memory/{scope}")
+async def delete_memory(scope: str):
+    """
+    Selectively wipe one memory store (or 'all' for every non-chemistry store).
+    Valid scopes: window, rag, kag, relationships, logs, all.
+    """
+    from pathlib import Path
+    from src.config.config import RUN_DIR
+    from src.application.infra.turn_job import is_running
+    from src.application.infra import ui_chat
+    from src.application.infra.stream_bus import stream_bus
+    from src.hippocampus.hippocampus import (
+        rag_wipe,
+        sliding_rag_wipe,
+        wipe_kag,
+        wipe_relationships,
+    )
+
+    if is_running():
+        return JSONResponse(
+            status_code=409,
+            content={"error": "Cannot wipe memory while a turn is running."},
+        )
+
+    scope = scope.strip().lower()
+    run = Path(RUN_DIR)
+    removed: list[str] = []
+
+    if scope == "window":
+        for fname in ("decoder_window.json", "prior_emotional_state.json"):
+            p = run / fname
+            if p.exists():
+                p.unlink(missing_ok=True)
+                removed.append(fname)
+        await asyncio.to_thread(sliding_rag_wipe)
+        removed.append("sliding_rag")
+        ui_chat.clear_messages()
+        removed.append("ui_chat")
+    elif scope == "rag":
+        await asyncio.to_thread(rag_wipe)
+        removed.append("rag")
+    elif scope == "kag":
+        removed.extend(await asyncio.to_thread(wipe_kag))
+    elif scope == "relationships":
+        removed.extend(await asyncio.to_thread(wipe_relationships))
+    elif scope == "logs":
+        for p in run.glob("conversation-*.jsonl"):
+            p.unlink(missing_ok=True)
+            removed.append(p.name)
+        for fname in ("consolidation_state.json", "turns.jsonl", "freetime_log.jsonl", "last_freetime.json", "last_freetime.md"):
+            p = run / fname
+            if p.exists():
+                p.unlink(missing_ok=True)
+                removed.append(fname)
+    elif scope == "all":
+        from src.brain.pipeline import erase_chat_history
+        res = await asyncio.to_thread(erase_chat_history)
+        removed.extend(res.get("removed") or [])
+        stream_bus.emit("scene_update", {})
+    else:
+        return JSONResponse(
+            status_code=400,
+            content={"error": f"Unknown memory scope: {scope!r}. Expected window, rag, kag, relationships, logs, or all."},
+        )
+
+    log("GATEWAY", f"Memory wiped ({scope}): {removed}")
+    return {"ok": True, "scope": scope, "removed": removed}

@@ -4,6 +4,7 @@ export type NavIconId =
   | 'chat'
   | 'overview'
   | 'chemistry'
+  | 'memory'
   | 'freetime'
   | 'trace'
   | 'history'
@@ -48,6 +49,13 @@ export const PRIMARY_NAV: PrimaryNavItem[] = [
     subtitle: 'Core 10 tonic editors, phasic queue & receptors',
     group: 'state',
     icon: 'chemistry',
+  },
+  {
+    href: '/admin/memory',
+    label: 'Memories',
+    subtitle: 'Short-term window, RAG, KAG reflections & relationships',
+    group: 'state',
+    icon: 'memory',
   },
   {
     href: '/admin/freetime',

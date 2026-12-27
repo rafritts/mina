@@ -28,6 +28,7 @@ def test_primary_nav_is_chat_plus_lab_routes() -> None:
         ("Chat", "/"),
         ("Overview", "/admin"),
         ("Chemistry", "/admin/neuro"),
+        ("Memories", "/admin/memory"),
         ("Free time", "/admin/freetime"),
         ("Turn trace", "/admin/context"),
         ("History", "/admin/history"),

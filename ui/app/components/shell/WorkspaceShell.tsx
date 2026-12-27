@@ -375,7 +375,7 @@ export function WorkspaceShell({ children }: { children: React.ReactNode }) {
           className="btn btn-ghost btn-sm"
           onClick={onClear}
           disabled={clearIsDisabled}
-          title="Clear transcript view (keeps chemistry & memory)"
+          title="Hide chat transcript on screen only (does not wipe Mina’s memories — use Memories or Tools → Full factory reset)"
         >
           <Trash2 className="h-3.5 w-3.5 sm:hidden" aria-hidden />
           <span className="hidden sm:inline">Clear</span>
