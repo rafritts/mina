@@ -49,10 +49,15 @@ _EMPTY_MIND: dict[str, Any] = {
     "stageLabel": None,
     "stimulus": None,
     "encoder": None,
+    "body": None,
     "emotion": None,
     "memory": [],
     "context": None,
     "reasoning": None,
+    "scene": None,
+    "startedAt": None,
+    "completedAt": None,
+    "stageTimes": {},
     "completed": False,
     "skipped": False,
 }
@@ -63,28 +68,45 @@ class MindAccumulator:
         self._mind: dict[str, Any] = {
             **_EMPTY_MIND,
             "memory": [],
+            "stageTimes": {},
         }
+
+    def _record_stage_time(self, stage: str | None, ts: float) -> None:
+        if not stage:
+            return
+        st = dict(self._mind.get("stageTimes") or {})
+        if stage not in st:
+            st[stage] = int(ts * 1000)
+            self._mind["stageTimes"] = st
 
     def handle(self, event: StreamEvent) -> None:
         t = event.type
         p = event.payload or {}
+        ts = float(event.ts or time.time())
         m = self._mind
 
         if t == "stimulus_land":
+            ms = int(ts * 1000)
             self._mind = {
                 **_EMPTY_MIND,
                 "active": True,
                 "stage": "sense",
                 "stageLabel": "Sensing",
                 "stimulus": p.get("preview"),
+                "startedAt": ms,
+                "stageTimes": {"sense": ms},
                 "memory": [],
             }
             return
 
         if t == "stage":
             m["active"] = True
-            m["stage"] = p.get("stage")
+            stage = p.get("stage")
+            m["stage"] = stage
             m["stageLabel"] = p.get("label")
+            if m.get("startedAt") is None:
+                m["startedAt"] = int(ts * 1000)
+            self._record_stage_time(stage, ts)
             with _state_lock:
                 if _state["status"] == "running":
                     _state["stage"] = m["stage"]
@@ -97,6 +119,12 @@ class MindAccumulator:
             if m.get("stage") in (None, "sense"):
                 m["stage"] = "chemistry"
                 m["stageLabel"] = "Chemistry settling"
+                self._record_stage_time("chemistry", ts)
+            return
+
+        if t == "body_state":
+            m["active"] = True
+            m["body"] = p
             return
 
         if t == "emotion_pillar":
@@ -105,6 +133,7 @@ class MindAccumulator:
             if not m.get("stage"):
                 m["stage"] = "feel"
                 m["stageLabel"] = "Feeling"
+                self._record_stage_time("feel", ts)
             return
 
         if t == "rag_hit":
@@ -138,6 +167,7 @@ class MindAccumulator:
             if not m.get("stage"):
                 m["stage"] = "situate"
                 m["stageLabel"] = "Situating"
+                self._record_stage_time("situate", ts)
             return
 
         if t == "reasoning":
@@ -146,20 +176,29 @@ class MindAccumulator:
             if not m.get("stage"):
                 m["stage"] = "decide"
                 m["stageLabel"] = "Deciding"
+                self._record_stage_time("decide", ts)
+            return
+
+        if t == "scene_update":
+            m["active"] = True
+            m["scene"] = p
             return
 
         if t == "response_complete":
             m["active"] = True
             m["completed"] = True
+            m["completedAt"] = int(ts * 1000)
             m["skipped"] = bool(p.get("skipped"))
             m["stage"] = "speak"
             m["stageLabel"] = "Silence" if m["skipped"] else "Speaking"
+            self._record_stage_time("speak", ts)
 
     def has_content(self) -> bool:
         m = self._mind
         return bool(
             m.get("stimulus")
             or m.get("encoder")
+            or m.get("body")
             or m.get("emotion")
             or m.get("context")
             or m.get("reasoning")
@@ -177,10 +216,15 @@ class MindAccumulator:
             "stageLabel": m.get("stageLabel"),
             "stimulus": m.get("stimulus"),
             "encoder": m.get("encoder"),
+            "body": m.get("body"),
             "emotion": m.get("emotion"),
             "memory": list(m.get("memory") or []),
             "context": m.get("context"),
             "reasoning": m.get("reasoning"),
+            "scene": m.get("scene"),
+            "startedAt": m.get("startedAt"),
+            "completedAt": m.get("completedAt"),
+            "stageTimes": dict(m.get("stageTimes") or {}),
             "completed": bool(m.get("completed")),
             "skipped": bool(m.get("skipped")),
         }

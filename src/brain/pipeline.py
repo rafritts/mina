@@ -238,6 +238,16 @@ async def run_pillar_chain(
     decoded = await asyncio.to_thread(sim.snapshot)
     body_state = await asyncio.to_thread(sim.body_state)
     big5 = sim.get_big5()
+    if emit_stream and isinstance(body_state, dict):
+        stream_bus.emit("body_state", {
+            "posture": body_state.get("posture", "baseline"),
+            "max_intensity": body_state.get("max_intensity", 0),
+            "sleeping": bool(body_state.get("sleeping", False)),
+            "axes": body_state.get("axes") or {},
+            "momentum": body_state.get("momentum") or [],
+            "behavioral_biases": body_state.get("behavioral_biases") or [],
+            "prompt_block": body_state.get("prompt_block", ""),
+        })
 
     # 4. Context-aware Insula pillar (fuses compiled body weather + what just landed)
     if emit_stream:
